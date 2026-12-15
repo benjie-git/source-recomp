@@ -1,9 +1,13 @@
 // SDL sur iOS : tailles en pixels pour le jeu (voir sdl_ios.h).
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
+#import <GameController/GameController.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <SDL.h>
+#include <SDL_syswm.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +79,209 @@ void rt_ios_view_set_scale(void *uiview, float wanted) {
 
 void rt_ios_touch_controls_attach(SDL_Window *window);
 void rt_ios_game_state_poll(void);
+int rt_ios_game_ui_visible(void);   // game_state.c: menus/loading or gameplay
+int rt_ios_pointer_active(void);   // touch_controls.m: pointer hover has reached the overlay
+extern int SDL_SendMouseMotion(SDL_Window *, int, int, int, int);
+extern int SDL_SendKeyboardKey(Uint8, SDL_Scancode);
+extern SDL_bool SDL_HasGCKeyboard(void);
+// Hardware keyboard text input. SDL only produces SDL_TEXTINPUT from its own
+// hidden text field, which is never focused while the on-screen keyboard hint
+// is off: GCKeyboard then delivers key events (Enter worked) but no characters.
+// This small first-responder field with an empty input view receives hardware
+// key text without ever raising the on-screen keyboard and posts SDL_TEXTINPUT
+// directly. Backspace and Enter still arrive as ordinary key events through
+// SDL's GCKeyboard handler.
+API_AVAILABLE(ios(13.0))
+@interface P2HardwareTextInput : UITextField
+@end
+static NSString *last_text_sent;
+static CFTimeInterval last_text_at;
+static void push_text_input(NSString *text) {
+    if (!text.length) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    // insertText: and pressesBegan: can both report the same keystroke; send once.
+    if ([last_text_sent isEqualToString:text] && now - last_text_at < 0.03) return;
+    last_text_sent = text;
+    last_text_at = now;
+    for (NSUInteger i = 0; i < text.length; ) {
+        NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:i];
+        NSString *chunk = [text substringWithRange:range];
+        i = NSMaxRange(range);
+        const char *utf8 = chunk.UTF8String;
+        if (!utf8 || !utf8[0] || (unsigned char)utf8[0] < ' ' || strlen(utf8) >= sizeof(((SDL_TextInputEvent *)0)->text)) continue;
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = SDL_TEXTINPUT;
+        event.text.windowID = game_window ? SDL_GetWindowID(game_window) : 0;
+        strcpy(event.text.text, utf8);
+        SDL_PushEvent(&event);
+    }
+}
+@implementation P2HardwareTextInput
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)insertText:(NSString *)text { push_text_input(text); }
+// When SDL has no GCKeyboard it receives keys from SDL_uikitview's presses
+// handlers; while this field is first responder those presses come here
+// instead, so forward them as SDL key events. UIPress.key.characters also
+// gives the typed text with the keyboard layout and modifiers applied.
+- (void)forwardPresses:(NSSet<UIPress *> *)presses down:(BOOL)down {
+    if (@available(iOS 13.4, *)) {
+        for (UIPress *press in presses) {
+            if (!press.key) continue;
+            if (down) push_text_input(press.key.characters);
+            if (!SDL_HasGCKeyboard())
+                SDL_SendKeyboardKey(down ? SDL_PRESSED : SDL_RELEASED, (SDL_Scancode)press.key.keyCode);
+        }
+    }
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self forwardPresses:presses down:YES];
+    [super pressesBegan:presses withEvent:event];
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self forwardPresses:presses down:NO];
+    [super pressesEnded:presses withEvent:event];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self forwardPresses:presses down:NO];
+    [super pressesCancelled:presses withEvent:event];
+}
+@end
+static P2HardwareTextInput *hardware_text_field;
+static int text_field_focus_state = -1;   // -1 unknown, 0 not focused, 1 focused
+static void sync_hardware_keyboard(SDL_Window *window) {
+    if (!window) return;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT) return;
+    UIWindow *uiwindow = info.info.uikit.window;
+    if (!uiwindow) return;
+    // P2_SCREEN_KEYBOARD=1 keeps the on-screen keyboard: SDL's own field is used.
+    if (SDL_GetHintBoolean(SDL_HINT_ENABLE_SCREEN_KEYBOARD, SDL_TRUE)) return;
+    // Always keep a text input responder ready: some iPad keyboards deliver
+    // key presses through UIKit without appearing in GCKeyboard.coalescedKeyboard.
+    if (!hardware_text_field) {
+        hardware_text_field = [[P2HardwareTextInput alloc] initWithFrame:CGRectMake(-2, -2, 1, 1)];
+        hardware_text_field.backgroundColor = UIColor.clearColor;
+        hardware_text_field.alpha = 0.01;
+        hardware_text_field.autocorrectionType = UITextAutocorrectionTypeNo;
+        hardware_text_field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        hardware_text_field.spellCheckingType = UITextSpellCheckingTypeNo;
+        hardware_text_field.smartQuotesType = UITextSmartQuotesTypeNo;
+        hardware_text_field.smartDashesType = UITextSmartDashesTypeNo;
+        hardware_text_field.inputView = [[UIView alloc] init];   // never show the on-screen keyboard
+        hardware_text_field.inputAssistantItem.leadingBarButtonGroups = @[];
+        hardware_text_field.inputAssistantItem.trailingBarButtonGroups = @[];
+        [uiwindow addSubview:hardware_text_field];
+    } else if (hardware_text_field.superview != uiwindow) {
+        [hardware_text_field removeFromSuperview];
+        [uiwindow addSubview:hardware_text_field];
+    }
+    // Keep text input enabled even if SDL's hidden field or a keyboard
+    // notification turned it off.
+    SDL_EventState(SDL_TEXTINPUT, SDL_ENABLE);
+    SDL_EventState(SDL_TEXTEDITING, SDL_ENABLE);
+    if (!hardware_text_field.isFirstResponder) {
+        hardware_text_field.hidden = NO;
+        [hardware_text_field becomeFirstResponder];
+    }
+    int focus = hardware_text_field.isFirstResponder ? 1 : 0;
+    if (focus != text_field_focus_state) {
+        text_field_focus_state = focus;
+        fprintf(stderr, "[ios] hardware text input field %s (GCKeyboard %d)\n",
+                focus ? "focused" : "not focused", SDL_HasGCKeyboard() ? 1 : 0);
+    }
+}
+// Mouse and trackpad. SDL's own GCMouse motion handler only sends events in
+// relative mouse mode, and UIPointerInteraction never reaches SDL's view while
+// the touch overlay covers it. Wrap each connected GCMouse's movement handler
+// to send relative motion directly in gameplay; menus keep SDL's absolute
+// pointer. The touch overlay has its own UIPointerInteraction for trackpads
+// reported as pointer touches rather than GCMouse. Buttons and scroll stay
+// with SDL's GCMouse handlers.
+static GCMouse *wrapped_mouse;
+static void (^wrapped_mouse_handler)(GCMouseInput *, float, float);
+static _Atomic int pointer_lock_requested;
+static void install_pointer_lock(UIViewController *controller) {
+    if (!controller) return;
+    if (@available(iOS 14.0, *)) {
+        static Class done;
+        Class cls = [controller class];
+        if (done == cls) return;
+        done = cls;
+        SEL sel = @selector(prefersPointerLocked);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) return;
+        IMP original = method_getImplementation(method);
+        IMP replacement = imp_implementationWithBlock(^BOOL(id self) {
+            if (atomic_load(&pointer_lock_requested)) return YES;
+            return ((BOOL (*)(id, SEL))original)(self, sel);
+        });
+        method_setImplementation(method, replacement);
+    }
+}
+static void sync_pointer(SDL_Window *window) {
+    if (!window) return;
+    BOOL mouse = NO, keyboard = NO;
+    if (@available(iOS 14.0, *)) mouse = GCMouse.mice.count > 0;
+    if (@available(iOS 14.0, *)) keyboard = GCKeyboard.coalescedKeyboard != nil;
+    if (mouse) {
+        GCMouse *m = GCMouse.mice.firstObject;
+        GCMouseInput *input = m.mouseInput;
+        if (m != wrapped_mouse || input.mouseMovedHandler != wrapped_mouse_handler) {
+            wrapped_mouse = m;
+            wrapped_mouse_handler = ^(GCMouseInput *mouseInput, float deltaX, float deltaY) {
+                (void)mouseInput;
+                if (rt_ios_game_ui_visible() || !game_window) return;
+                SDL_SendMouseMotion(game_window, 0, 1, (int)lroundf(deltaX), (int)lroundf(-deltaY));
+            };
+            input.mouseMovedHandler = wrapped_mouse_handler;
+            fprintf(stderr, "[ios] mouse connected: relative motion in gameplay\n");
+        }
+    } else if (wrapped_mouse) {
+        wrapped_mouse = nil;
+        wrapped_mouse_handler = nil;
+        fprintf(stderr, "[ios] mouse disconnected\n");
+    }
+    // Pointer lock: keeps the pointer hidden and gives unbounded motion (the
+    // cursor can no longer reach a screen edge). Requested only during gameplay,
+    // when a keyboard, mouse/trackpad or pointer hover is present; menus keep
+    // the absolute pointer.
+    BOOL pointer = mouse || keyboard || rt_ios_pointer_active();
+    BOOL want_relative = pointer && !rt_ios_game_ui_visible();
+    static int relative = -1;
+    if ((int)want_relative != relative) {
+        if (SDL_SetRelativeMouseMode(want_relative ? SDL_TRUE : SDL_FALSE) == 0) {
+            relative = want_relative;
+            fprintf(stderr, "[ios] pointer lock %s (%s)\n", want_relative ? "requested" : "released",
+                    mouse ? "mouse" : keyboard ? "keyboard" : "trackpad");
+        }
+    }
+    // SDL only requests UIKit's pointer lock when its GCMouse path is active;
+    // trackpads reported as pointer touches never enable it. Request pointer
+    // lock on the SDL view controller directly: it keeps the cursor hidden and
+    // gives unbounded relative motion instead of stopping at the screen edge.
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_UIKIT && info.info.uikit.window) {
+        UIWindow *uiwindow = info.info.uikit.window;
+        UIViewController *controller = uiwindow.rootViewController;
+        if (@available(iOS 14.0, *)) {
+            install_pointer_lock(controller);
+            int wanted = want_relative ? 1 : 0;
+            if (atomic_load(&pointer_lock_requested) != wanted) {
+                atomic_store(&pointer_lock_requested, wanted);
+                [controller setNeedsUpdateOfPrefersPointerLocked];
+            }
+            static int logged_lock = -1;
+            BOOL locked = uiwindow.windowScene.pointerLockState.isLocked;
+            if ((int)locked != logged_lock) {
+                logged_lock = locked;
+                fprintf(stderr, "[ios] pointer lock %s\n", locked ? "locked" : "unlocked");
+            }
+        }
+    }
+}
 SDL_Window *rt_ios_create_window(const char *title, int x, int y, int w, int h, Uint32 flags) {
     if (rt_ios_render_scale() > 1) flags |= SDL_WINDOW_ALLOW_HIGHDPI;
     rt_ios_lifecycle_init();   // pause en arrière-plan (lifecycle_ios.m)
@@ -137,6 +344,8 @@ int rt_ios_poll_event(SDL_Event *event) {
     rt_ios_pause_while_inactive();   // app quittée : attendre son retour (lifecycle_ios.m)
     rt_ios_scene_resync(game_window);   // taille de la fenêtre SDL = celle de sa vue (scene_ios.m)
     rt_ios_game_state_poll();   // menus/chargement ou partie (game_state.c), pour les commandes tactiles
+    sync_pointer(game_window);   // trackpad/souris : relatif en partie, absolu dans les menus
+    sync_hardware_keyboard(game_window);   // clavier matériel : SDL_TEXTINPUT pour la console
     int got = SDL_PollEvent(event);
     if (!got || !event) return got;
     double rx, ry;

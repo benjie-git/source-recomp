@@ -18,6 +18,9 @@
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>UIRequiresFullScreen</key><true/>
+    <!-- Mouse/trackpad: without this key, iOS delivers them as touches and SDL
+         (SDL_InitGCMouse) ignores their motion, buttons and scroll. -->
+    <key>UIApplicationSupportsIndirectInputEvents</key><true/>
     <!-- ProMotion : sans cette clé, un iPhone limite l'app à 60 Hz. -->
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>UIStatusBarHidden</key><true/>

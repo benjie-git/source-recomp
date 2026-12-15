@@ -60,6 +60,8 @@
 #include "scene_ios.h"
 
 int rt_ios_game_ui_visible(void);   // game_state.c
+static _Atomic int pointer_active;
+int rt_ios_pointer_active(void) { return atomic_load(&pointer_active); }
 extern _Atomic unsigned long rt_ios_frames;  // gl_ios.m : images présentées
 extern _Atomic int rt_ios_metal_active;      // metal_ios.m : rendu Direct3D 9 en cours
 void rt_ios_move_response_linear(int on);
@@ -216,9 +218,14 @@ static BOOL sensors_wanted(CFTimeInterval *idle_since, BOOL playing, CFTimeInter
 // Ce que montre le compteur : comparé avant de construire textes et bitmap.
 typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; } FpsKey;
 
-@interface P2TouchControls : UIView
+@interface P2TouchControls : UIView <UIPointerInteractionDelegate>
 - (instancetype)initWithWindow:(SDL_Window *)window host:(UIView *)hostView;
 @end
+@interface P2TouchControls (PointerButtons)
+- (void)mouseButton:(Uint8)button down:(BOOL)down at:(CGPoint)p;
+@end
+extern int SDL_SendMouseMotion(SDL_Window *, int, int, int, int);
+extern SDL_bool SDL_HasGCMouse(void);
 
 @implementation P2TouchControls {
     SDL_Window *window;
@@ -266,6 +273,8 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
     BOOL cancelling;              // touchesCancelled : relâchement sans effet (pas de sauvegarde)
     CALayer *fpsLayer;        // compteur d'images (bitmap de la taille de son cadre)
     FpsKey fpsKey;            // ce qu'il montre : redessiné seulement quand cela change
+    CGPoint pointerAt;        // dernier point du pointeur (trackpad/souris non GCMouse)
+    BOOL pointerSeen;
 }
 
 - (instancetype)initWithWindow:(SDL_Window *)sdlWindow host:(UIView *)hostView {
@@ -274,11 +283,13 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
         sdlHost = hostView;
         windowID = SDL_GetWindowID(window);
         self.multipleTouchEnabled = YES; self.backgroundColor = UIColor.clearColor; self.opaque = NO;
+        if (@available(iOS 13.4, *)) [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
         fingers = [NSMapTable strongToStrongObjectsMapTable];
         trackpad = [NSUserDefaults.standardUserDefaults boolForKey:kTrackpadKey];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification,
-                                          GCKeyboardDidConnectNotification, GCKeyboardDidDisconnectNotification])
+                                          GCKeyboardDidConnectNotification, GCKeyboardDidDisconnectNotification,
+                                          GCMouseDidConnectNotification, GCMouseDidDisconnectNotification])
             [center addObserver:self selector:@selector(devicesChanged) name:name object:nil];
         [self devicesChanged];
         dataTaps = -1;
@@ -305,9 +316,17 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
     for (GCController *c in GCController.controllers) gamepad |= c.extendedGamepad != nil;
     // Manette que le jeu verra (sauf pilote MFi de SDL coupé, SDL_JOYSTICK_MFI=0).
     physicalPad = gamepad && SDL_GetHintBoolean(SDL_HINT_JOYSTICK_MFI, SDL_TRUE);
-    BOOL any = gamepad || GCKeyboard.coalescedKeyboard != nil;
+    BOOL pointer = NO;
+    if (@available(iOS 14.0, *)) pointer = GCMouse.mice.count > 0;
+    BOOL any = gamepad || GCKeyboard.coalescedKeyboard != nil || pointer;
     if (rt_ios_env_flag("P2_TOUCH_CONTROLS", 0)) any = NO;   // 1 : jamais cachée (essais sur simulateur)
     if (any != concealed) { concealed = any; [self setNeedsRender]; }
+}
+// Keyboard or trackpad in use: the overlay stays hidden even if the screen is touched.
+static BOOL pointing_input_attached(void) {
+    if (GCKeyboard.coalescedKeyboard != nil) return YES;
+    if (@available(iOS 14.0, *)) return GCMouse.mice.count > 0;
+    return NO;
 }
 
 // Change d'hôte (fenêtre de SDL ou moitié basse du portrait) sans attendre l'image suivante : le
@@ -748,15 +767,72 @@ static Sint16 axis_value(CGFloat speed, int response) {
     for (P2Finger *f in fingers.objectEnumerator) if (f.role == role) return YES;
     return NO;
 }
+// Pointer (trackpad/mouse) events are not fingers: touch controls ignore them.
+static BOOL is_direct_touch(UITouch *t) {
+    if (@available(iOS 9.0, *)) {
+        if ([t respondsToSelector:@selector(type)]) return t.type == UITouchTypeDirect;
+    }
+    return YES;
+}
+static void pointer_mouse_button(P2TouchControls *self, UIEvent *event, BOOL down, CGPoint p) API_AVAILABLE(ios(9.0));
+
 // Un toucher secoue le téléphone : pas de tape au dos autour (début et fin).
 static void backtap_touches(NSSet<UITouch *> *touches) {
-    for (UITouch *t in touches) rt_ios_backtap_touch(t.timestamp);
+    for (UITouch *t in touches) if (is_direct_touch(t)) rt_ios_backtap_touch(t.timestamp);
 }
+
+// Trackpads that iOS reports as pointer touches instead of GCMouse: hover
+// deltas become relative mouse motion in gameplay, and clicks are forwarded as
+// mouse buttons below.
+- (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
+                      regionForRequest:(UIPointerRegionRequest *)request
+                         defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
+    (void)interaction; (void)defaultRegion;
+    if (request) atomic_store(&pointer_active, 1);
+    if (request && !SDL_HasGCMouse() && !menu) {
+        CGPoint p = request.location;
+        if (pointerSeen) {
+            Sint32 dx = (Sint32)lround(p.x - pointerAt.x), dy = (Sint32)lround(p.y - pointerAt.y);
+            if (dx || dy) {
+                SDL_Event e = {0};
+                e.type = SDL_MOUSEMOTION;
+                e.motion.windowID = windowID;
+                e.motion.xrel = dx; e.motion.yrel = dy;
+                SDL_PushEvent(&e);
+            }
+        }
+        pointerAt = p;
+        pointerSeen = YES;
+    } else {
+        pointerSeen = NO;
+    }
+    return [UIPointerRegion regionWithRect:self.bounds identifier:nil];
+}
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction
+                        styleForRegion:(UIPointerRegion *)region API_AVAILABLE(ios(13.4)) {
+    (void)interaction; (void)region;
+    return menu ? nil : [UIPointerStyle hiddenPointerStyle];
+}
+// Forward a non-GCMouse pointer click as a mouse button event (SDL's touch
+// view does the same, but the touch overlay covers it in gameplay).
+static void pointer_mouse_button(P2TouchControls *self, UIEvent *event, BOOL down, CGPoint p) {
+    if (SDL_HasGCMouse()) return;   // GCMouse already delivers the buttons
+    for (int i = 1; i <= 5; ++i) {
+        if (!(event.buttonMask & SDL_BUTTON(i))) continue;
+        Uint8 button = i == 1 ? SDL_BUTTON_LEFT : i == 2 ? SDL_BUTTON_RIGHT : i == 3 ? SDL_BUTTON_MIDDLE : (Uint8)i;
+        [self mouseButton:button down:down at:p];
+    }
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
-    concealed = NO;   // un toucher ramène la surcouche cachée pour une manette
-    backtap_touches(touches);
+    BOOL anyDirect = NO;
     for (UITouch *t in touches) {
+        if (!is_direct_touch(t)) {
+            if (@available(iOS 9.0, *)) pointer_mouse_button(self, event, YES, [t locationInView:self]);
+            continue;
+        }
+        anyDirect = YES;
+        if (concealed && pointing_input_attached()) continue;   // overlay hidden for keyboard/trackpad
         P2Finger *f = [P2Finger new];
         f.start = f.at = [t locationInView:self];
         // Coin haut gauche : affiche ou masque le compteur d'images, choix gardé
@@ -783,12 +859,17 @@ static void backtap_touches(NSSet<UITouch *> *touches) {
         else continue;   // second doigt sur un stick déjà tenu : ignoré
         [fingers setObject:f forKey:t];
     }
+    if (anyDirect) {
+        if (!pointing_input_attached()) concealed = NO;   // a finger brings back the overlay hidden for a controller
+        backtap_touches(touches);
+    }
     [self updateMove]; [self setNeedsRender];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     BOOL changed = NO;   // la surcouche ne dessine que les sticks d'après la position des doigts
     for (UITouch *t in touches) {
+        if (!is_direct_touch(t)) continue;   // pointer hover is handled by pointerInteraction
         P2Finger *f = [fingers objectForKey:t];
         CGPoint p = [t locationInView:self];
         // Stick gauche, ou droit hors mode trackpad : son bouton suit le doigt.
@@ -811,9 +892,12 @@ static void backtap_touches(NSSet<UITouch *> *touches) {
     if (changed) [self setNeedsRender];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     backtap_touches(touches);
     for (UITouch *t in touches) {
+        if (!is_direct_touch(t)) {
+            if (@available(iOS 9.0, *)) pointer_mouse_button(self, event, NO, [t locationInView:self]);
+            continue;
+        }
         P2Finger *f = [fingers objectForKey:t];
         if (f.role == ROLE_BUTTON && !f.toggle) [self action:f.action down:NO];
         // Sprint en bascule : il s'arrête quand le pouce quitte le stick.
