@@ -71,7 +71,7 @@ static void exclude_from_backup(const char *documents) {
     }
     if (done[0] || already[0])
         fprintf(stderr, "[ios] sauvegarde iCloud : exclus %s%s%s%s, %s gardé\n", done,
-                done[0] && already[0] ? " ; " : "", already[0] ? "déjà exclus " : "", already, rt_ios_current_game()->userdata);
+                done[0] && already[0] ? " ; " : "", already[0] ? "déjà exclus " : "", already, rt_ios_current_game()->profile->userdata);
 }
 
 int main(int argc, char **argv) {
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "[ios] réglages : %s\n", applied ? settings : "aucun modifié");
     const rt_ios_game *game = rt_ios_current_game();
-    fprintf(stderr, "[ios] jeu : %s (mod %s, %s)\n", game->name, game->mod, game->userdata);
+    fprintf(stderr, "[ios] jeu : %s (mod %s, %s)\n", game->profile->name, game->profile->mod, game->profile->userdata);
     // Tapes au dos coupées par défaut dans HL2 (game_ios.c) ; P2_BACKTAP=1 les rend.
     if (!game->back_taps) setenv("P2_BACKTAP", "0", 0);
     // Rendu Metal (P2_RENDERER=d3d9, Réglages > Rendu) : vérifié avant que
@@ -117,9 +117,9 @@ int main(int argc, char **argv) {
     if (slash) *slash = 0;
     // Stub Steam du build iOS (runtime/ios/steam_stub.c) : lié dans l'exécutable.
     setenv("P2_STEAM_API_DYLIB", exe, 0);
-    setenv("SteamAppId", game->app_id, 0);
-    setenv("SteamGameId", game->app_id, 0);
-    push(argc > 0 ? argv[0] : game->name);
+    setenv("SteamAppId", game->profile->app_id, 0);
+    setenv("SteamGameId", game->profile->app_id, 0);
+    push(argc > 0 ? argv[0] : game->profile->name);
     if (argc > 1) for (int i = 1; i < argc; ++i) push(argv[i]);
     else {
         read_launch_file(bundle);
@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
             int present = 0;
             for (int i = 1; i < count; ++i) present |= !strcmp(arguments[i], defaults[d].option);
             char path[PATH_MAX]; struct stat st;
-            snprintf(path, sizeof(path), "%s/%s", documents, defaults[d].folder ? defaults[d].folder : game->userdata);
+            snprintf(path, sizeof(path), "%s/%s", documents, defaults[d].folder ? defaults[d].folder : game->profile->userdata);
             if (present) continue;
             if (defaults[d].create) mkdir(path, 0755);
             else if (stat(path, &st) || !S_ISDIR(st.st_mode)) continue;
@@ -158,7 +158,7 @@ int main(int argc, char **argv) {
     // Échelle de rendu choisie (Réglages ou P2_IOS_RENDER_SCALE) : la
     // résolution du jeu suit, sinon video.txt garderait l'ancienne. HL2 : toujours
     // (sinon il démarre en 640×480, étiré sur l'écran).
-    if ((getenv("P2_IOS_RENDER_SCALE") || strcmp(game->name, "portal2")) && count + 4 < 256) {
+    if ((getenv("P2_IOS_RENDER_SCALE") || strcmp(game->profile->name, "portal2")) && count + 4 < 256) {
         int present = 0;
         for (int i = 1; i < count; ++i) present |= !strcmp(arguments[i], "-w") || !strcmp(arguments[i], "-width");
         int w = 0, h = 0;

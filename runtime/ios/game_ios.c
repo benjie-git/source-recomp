@@ -1,6 +1,7 @@
-// Profils de jeu du build iOS (voir game_ios.h). La table suit tools/games.py
-// (mod, appid) ; tests/checks_touch_layout.c et tests/test_games.py vérifient
-// la concordance.
+// iOS build profiles (see game_ios.h). The game data (mod, userdata, appid,
+// ICvar interface/index) lives in the shared runtime/game_profile.c; this file
+// only adds the iOS touch layout and back-tap default and reads the P2Game
+// key from the Info.plist.
 #include "game_ios.h"
 #include <TargetConditionals.h>
 #include <stddef.h>
@@ -9,32 +10,35 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
-static const rt_ios_game games[] = {
-    // Le dossier « portal2-userdata » reste celui des installations existantes.
-    // ICvar : IAppSystem à 8 entrées, puis AllocateDLLIdentifier, Register/
-    // UnregisterConCommand, UnregisterConCommands, GetCommandLineValue.
-    {"portal2", "portal2", "portal2-userdata", "620", 1, RT_IOS_LAYOUT_PORTAL2, "VEngineCvar007", 13},
-    // Tapes au dos coupées : elles ne donnent qu'un clic bref, alors que les
-    // armes automatiques de HL2 se tirent en tenant le bouton, et un tir
-    // involontaire coûte des munitions ou réveille les ennemis. P2_BACKTAP=1
-    // les rend (gauche : tir, droite : tir secondaire).
-    // ICvar de Source 2013 : IAppSystem à 5 entrées (Connect, Disconnect,
-    // QueryInterface, Init, Shutdown), donc FindCommandBase en 10 ; vérifié
-    // dans libvstdlib.so du dépôt 224 (table dont l'entrée 2 compare le nom à
-    // « VEngineCvar004 », 5 incrémente un compteur, 10 et 11 parcourent la
-    // liste des commandes par GetCommands, 16 et 17).
-    {"hl2", "hl2_complete", "hl2-userdata", "220", 0, RT_IOS_LAYOUT_HL2, "VEngineCvar004", 10},
-    // Portal 1 : même Source 2013 que Half-Life 2 (ICvar VEngineCvar004, base 10).
-    // La disposition tactile de Portal 2 convient : elle a les deux boutons de
-    // portail, que le pistolet double de Portal 1 utilise aussi. Tapes au dos :
-    // le tir du portail, comme Portal 2.
-    {"portal1", "portal", "portal-userdata", "400", 1, RT_IOS_LAYOUT_PORTAL2, "VEngineCvar004", 10},
+static const struct {
+    const char *name;
+    int back_taps;
+    rt_ios_layout layout;
+} ios_profiles[] = {
+    // Back taps off for Half-Life 2: automatic weapons are fired by holding
+    // the trigger, and an accidental shot costs ammo or alerts enemies.
+    // P2_BACKTAP=1 restores them.
+    {"portal2", 1, RT_IOS_LAYOUT_PORTAL2},
+    {"hl2", 0, RT_IOS_LAYOUT_HL2},
+    // Portal 1 uses the Source 2013 ICvar (shared profile) and Portal 2's
+    // two-button portal layout.
+    {"portal1", 1, RT_IOS_LAYOUT_PORTAL2},
 };
 
+static const rt_ios_game *ios_named(const rt_game_profile *profile) {
+    for (size_t i = 0; profile && i < sizeof(ios_profiles) / sizeof(*ios_profiles); ++i)
+        if (!strcmp(ios_profiles[i].name, profile->name)) {
+            static rt_ios_game games[3];
+            games[i].profile = profile;
+            games[i].layout = ios_profiles[i].layout;
+            games[i].back_taps = ios_profiles[i].back_taps;
+            return &games[i];
+        }
+    return NULL;
+}
+
 const rt_ios_game *rt_ios_game_named(const char *name) {
-    for (size_t i = 0; name && i < sizeof(games) / sizeof(*games); ++i)
-        if (!strcmp(games[i].name, name)) return &games[i];
-    return &games[0];
+    return ios_named(rt_game_profile_named(name));
 }
 
 const rt_ios_game *rt_ios_current_game(void) {
@@ -46,9 +50,8 @@ const rt_ios_game *rt_ios_current_game(void) {
     CFTypeRef value = bundle ? CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("P2Game")) : NULL;
     if (value && CFGetTypeID(value) == CFStringGetTypeID())
         CFStringGetCString((CFStringRef)value, name, sizeof(name), kCFStringEncodingUTF8);
-    current = rt_ios_game_named(name);
-#else
-    current = rt_ios_game_named(NULL);
+    rt_game_profile_set_current(name);
 #endif
+    current = ios_named(rt_game_profile_current());
     return current;
 }

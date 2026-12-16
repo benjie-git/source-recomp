@@ -106,6 +106,33 @@ int rt_paths_init(const char *game,const char *linux,const char *user) {
 #endif
     return 0;
 }
+// Fichier factice bin/client.dll : le moteur Linux vérifie son CRC avant de
+// rejoindre un serveur distant, sans jamais le charger (il charge client.so).
+// Les copies Windows du jeu ne sont pas garanties sur iOS ni dans le dépôt
+// extrait ; un même contenu dans la copie utilisateur donne le même CRC des
+// deux côtés et ce contrôle ne bloque plus la coop LAN.
+int rt_paths_install_client_dll_stub(const char *mod) {
+    static const char stub[] = "source-recomp client.dll crc placeholder\n";
+    char paths[2][PATH_MAX]; int count = 0;
+    if (mod && *mod) {
+        int n = snprintf(paths[count], sizeof(paths[count]), "%s/%s/bin/client.dll", user_root, mod);
+        if (n > 0 && n < (int)sizeof(paths[count])) ++count;
+    }
+    { int n = snprintf(paths[count], sizeof(paths[count]), "%s/bin/client.dll", user_root);
+      if (n > 0 && n < (int)sizeof(paths[count])) ++count; }
+    for (int i = 0; i < count; ++i) {
+        char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", paths[i]);
+        for (char *p = dir + strlen(user_root) + 1; *p; ++p) if (*p == '/') {
+            *p = 0; if (mkdir(dir, 0755) && errno != EEXIST) return -1; *p = '/';
+        }
+        FILE *f = fopen(paths[i], "wb");
+        if (!f) return -1;
+        size_t n = fwrite(stub, 1, sizeof(stub) - 1, f);
+        if (fclose(f) || n != sizeof(stub) - 1) return -1;
+    }
+    rt_paths_invalidate();
+    return 0;
+}
 // Le répertoire des marques de suppression n'existe pas dans la vue invitée.
 static int reserved(const char *relative) {
     size_t length=strlen(RT_WHITEOUTS);

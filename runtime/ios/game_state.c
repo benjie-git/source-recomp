@@ -13,13 +13,16 @@
 // plus bas.
 //
 // Appelé depuis SDL_PollEvent (sdl_ios.m), sur le thread principal du jeu,
-// verrou invité tenu, au plus dix fois par seconde.
+// verrou invité tenu, à chaque lecture d'événement ; l'état du jeu et les
+// variables sont interrogés au plus dix fois par seconde, la file de commandes
+// console (runtime/console.c) est vidée à chaque passage.
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "console.h"
 #include "game_ios.h"
 #include "modules.h"
 #include "rt.h"
@@ -40,16 +43,7 @@ int rt_ios_game_ui_visible(void) { return ui_visible; }
 // en réponse linéaire (0) tant que la manette virtuelle est là, et retrouve sa
 // valeur quand elle part (vraie manette branchée).
 //
-// Variables lues et écrites par ICvar (libvstdlib.so ; « VEngineCvar007 »
-// pour Portal 2, « VEngineCvar004 » pour HL2) : FindCommandBase, 14e entrée de
-// sa table pour Portal 2 (IAppSystem en a 8, puis AllocateDLLIdentifier,
-// Register/UnregisterConCommand, UnregisterConCommands, GetCommandLineValue ;
-// même indice que l'outil SAR), 11e pour HL2 (game_ios.c). Le résultat
-// est vérifié par son nom (ConCommandBase : vptr, m_pNext, m_bRegistered,
-// m_pszName) avant tout usage ; la valeur est posée par IConVar::SetValue(const
-// char *), 1re entrée de la table d'IConVar (à +24 dans ConVar), et relue dans
-// m_pszString (+36) du parent (+28).
-static uint32_t icvar;            // 0 : pas encore ; 1 : introuvable
+// FindCommandBase et l'écriture de l'IConVar vivent dans runtime/console.c.
 static int linear_wanted;         // demandé par touch_controls.m
 static char saved_response[16];   // valeur du jeu à rendre ("" : rien à rendre)
 static int response = -1;         // valeur actuelle de joy_response_move (-1 : inconnue)
@@ -58,114 +52,32 @@ static int convar_broken;         // vérification échouée : ne plus rien tent
 void rt_ios_move_response_linear(int on) { linear_wanted = on; }
 int rt_ios_move_response(void) { return response; }
 
-static uint32_t guest_text(const char *text) {
-    uint32_t address = rt_alloc((uint32_t)strlen(text) + 1);
-    if (address) memcpy(GPTR(address), text, strlen(text) + 1);
-    return address;
-}
-static int plausible(uint32_t address) { return address >= 0x10000 && address < RT_IMPORT_BASE - 64; }
-// ConVar invitée de ce nom, ou 0.
-static uint32_t find_convar(CPU *c, const char *name) {
-    if (!icvar) {
-        const GuestModule *vstdlib = rt_find_module("libvstdlib.so");
-        uint32_t create = vstdlib ? rt_module_symbol(vstdlib, "CreateInterface") : 0;
-        uint32_t text = create ? guest_text(rt_ios_current_game()->cvar_interface) : 0;
-        uint32_t args[2] = {text, 0};
-        icvar = text ? rt_invoke(c, create, args, 2) : 0;
-        rt_free(text);
-        if (!icvar) icvar = 1;
-    }
-    if (icvar == 1) return 0;
-    uint32_t text = guest_text(name);
-    if (!text) return 0;
-    uint32_t args[2] = {icvar, text};
-    uint32_t base = rt_invoke(c, R32(R32(icvar) + rt_ios_current_game()->find_command_base * 4), args, 2);
-    rt_free(text);
-    if (!plausible(base) || !plausible(R32(base + 12)) || strcmp(GPTR(R32(base + 12)), name) ||
-        !plausible(R32(base + 28))) return 0;
-    return base;
-}
-static const char *convar_string(uint32_t convar) {
-    uint32_t text = R32(R32(convar + 28) + 36);
-    return plausible(text) ? GPTR(text) : "";
-}
-static int set_convar(CPU *c, uint32_t convar, const char *value) {
-    uint32_t text = guest_text(value);
-    if (!text) return 0;
-    uint32_t args[2] = {convar + 24, text};
-    rt_invoke(c, R32(R32(convar + 24)), args, 2);
-    rt_free(text);
-    return !strcmp(convar_string(convar), value);
-}
 static void update_move_response(CPU *c) {
     if (convar_broken) return;
-    uint32_t convar = find_convar(c, "joy_response_move");
+    uint32_t convar = rt_console_find_convar(c, "joy_response_move");
     if (!convar) {
-        if (icvar && !ui_visible) { convar_broken = 1; fprintf(stderr, "[ios] joy_response_move introuvable : réponse du jeu gardée\n"); }
+        if (rt_console_icvar(c) && !ui_visible) { convar_broken = 1; fprintf(stderr, "[ios] joy_response_move introuvable : réponse du jeu gardée\n"); }
         return;
     }
-    const char *now = convar_string(convar);
+    const char *now = rt_console_convar_string(convar);
     if (linear_wanted && strcmp(now, "0")) {
         // Pas pendant un menu : la configuration y est encore exécutée et
         // écraserait la valeur ; elle l'est avant l'entrée en partie.
         if (ui_visible) { response = now[0] ? (int)strtol(now, NULL, 10) : -1; return; }
         snprintf(saved_response, sizeof(saved_response), "%s", now);
-        if (!set_convar(c, convar, "0")) {
+        if (!rt_console_set_convar(c, convar, "0")) {
             convar_broken = 1; saved_response[0] = 0;
             fprintf(stderr, "[ios] joy_response_move : écriture non vérifiée, réponse du jeu gardée\n");
         } else fprintf(stderr, "[ios] joy_response_move %s -> 0 (stick tactile linéaire)\n", saved_response);
     } else if (!linear_wanted && saved_response[0]) {
-        if (!strcmp(now, "0")) set_convar(c, convar, saved_response);
-        fprintf(stderr, "[ios] joy_response_move rendu : %s\n", convar_string(convar));
+        if (!strcmp(now, "0")) rt_console_set_convar(c, convar, saved_response);
+        fprintf(stderr, "[ios] joy_response_move rendu : %s\n", rt_console_convar_string(convar));
         saved_response[0] = 0;
     }
-    now = convar_string(convar);
+    now = rt_console_convar_string(convar);
     response = now[0] ? (int)strtol(now, NULL, 10) : -1;
 }
 
-// ---- Commandes console (P2_IOS_AUTOEXEC, ci-dessous) ----------------------
-// Trouvées par ICvar (FindCommandBase, comme les variables), puis leur rappel
-// appelé directement avec un CCommand invité : ConCommand garde le rappel à
-// +24 et ses drapeaux à +32 (bit 1 : rappel à arguments, bit 2 : interface) ;
-// CCommand = argc, taille d'argv[0], deux tampons de 512 octets, 64 pointeurs.
-// Diagnostics seulement (getpos ; P2_IOS_AUTOEXEC pour le banc). Une commande
-// du serveur (setpos…) passe par « cmd », qui l'envoie comme un joueur.
-static void run_console_command(CPU *c, const char *line) {
-    enum { ARGV = 64, LENGTH = 512, SIZE = 8 + 2 * LENGTH + 4 * ARGV };
-    char name[64] = {0};
-    sscanf(line, "%63s", name);
-    if (!name[0] || strlen(line) >= LENGTH) return;
-    if (!icvar) find_convar(c, "joy_response_move");   // initialise icvar
-    if (icvar <= 1) return;
-    uint32_t text = guest_text(name);
-    if (!text) return;
-    uint32_t args[2] = {icvar, text};
-    uint32_t base = rt_invoke(c, R32(R32(icvar) + rt_ios_current_game()->find_command_base * 4), args, 2);
-    rt_free(text);
-    if (!plausible(base) || !plausible(R32(base + 12)) || strcmp(GPTR(R32(base + 12)), name)) {
-        fprintf(stderr, "[ios] commande %s introuvable\n", name); return;
-    }
-    uint32_t callback = R32(base + 24); uint8_t bits = *(uint8_t *)GPTR(base + 32);
-    if (!plausible(callback) || (bits & 4)) { fprintf(stderr, "[ios] commande %s : rappel inattendu\n", name); return; }
-    uint32_t command = rt_alloc(SIZE);
-    if (!command) return;
-    memset(GPTR(command), 0, SIZE);
-    char *full = GPTR(command + 8), *argv = GPTR(command + 8 + LENGTH);
-    snprintf(full, LENGTH, "%s", line);
-    // Mots séparés par des espaces, chacun terminé par un zéro dans m_pArgvBuffer.
-    uint32_t argc = 0, at = 0;
-    for (const char *p = line; *p && argc < ARGV;) {
-        while (*p == ' ') ++p;
-        if (!*p) break;
-        W32(command + 8 + 2 * LENGTH + 4 * argc, command + 8 + LENGTH + at);
-        while (*p && *p != ' ' && at < LENGTH - 1) argv[at++] = *p++;
-        argv[at++] = 0; ++argc;
-    }
-    W32(command, argc); W32(command + 4, (uint32_t)strlen(name));
-    fprintf(stderr, "[ios] commande %s\n", line);
-    if (bits & 2) rt_invoke(c, callback, &command, 1); else rt_invoke(c, callback, NULL, 0);
-    rt_free(command);
-}
 // P2_IOS_AUTOEXEC="var=valeur;commande args;pause 2;…" : exécuté 5 s après la
 // première entrée en partie (banc : sv_cheats=1;cmd setpos …;cmd setang …) ;
 // « pause N » attend N secondes avant la suite.
@@ -188,20 +100,21 @@ static void autoexec(CPU *c) {
         if (sscanf(item, "pause %lf", &seconds) == 1) resume = now + (uint64_t)(seconds * 1000);
         else if (equal && !strchr(item, ' ')) {
             *equal = 0;
-            uint32_t convar = find_convar(c, item);
-            int ok = convar && set_convar(c, convar, equal + 1);
+            uint32_t convar = rt_console_find_convar(c, item);
+            int ok = convar && rt_console_set_convar(c, convar, equal + 1);
             fprintf(stderr, "[ios] %s = %s : %s\n", item, equal + 1, ok ? "posé" : "échec");
-        } else run_console_command(c, item);
+        } else rt_console_execute(c, item);
     }
     if (!next) done = 1;
 }
 
 void rt_ios_game_state_poll(void) {
+    CPU *c = rt_foreign_thread_attach();   // thread invité courant : son CPU
+    if (!c) return;
+    rt_console_drain(c, 4);   // commandes de la surcouche LAN et des diagnostics
     uint64_t now = SDL_GetTicks64();
     if (now < next_query) return;
     next_query = now + 100;
-    CPU *c = rt_foreign_thread_attach();   // thread invité courant : son CPU
-    if (!c) return;
     if (!engine_vgui) {
         if (now < next_lookup) return;
         next_lookup = now + 1000;   // engine.so pas encore initialisé : réessayer

@@ -124,7 +124,7 @@ def host_flags(prefix=None):
     cflags = [f'-I{prefix}/include', f'-I{prefix}/include/freetype2', '-DGL_SILENCE_DEPRECATION',
               '-DOPENAL_DEPRECATED=', '-DAL_SILENCE_DEPRECATION']
     libs = [f'-L{prefix}/lib', f'-Wl,-rpath,{prefix}/lib', '-lSDL2', '-lfreetype', '-lfontconfig', '-liconv',
-            '-framework', 'OpenGL', '-framework', 'OpenAL', '-lobjc']
+            '-framework', 'OpenGL', '-framework', 'OpenAL', '-framework', 'Cocoa', '-lobjc']
     return cflags, libs
 
 

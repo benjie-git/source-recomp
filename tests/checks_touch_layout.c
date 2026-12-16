@@ -13,15 +13,15 @@ RT_CHECK(ios_game_profile_from_plist_key) {
     // Portal 1 : Source 2013 comme HL2 (même ICvar), mais les deux boutons de
     // portail et les tapes au dos de Portal 2.
     const rt_ios_game *p1 = rt_ios_game_named("portal1");
-    assert(p1 != p2 && !strcmp(p1->mod, "portal") && !strcmp(p1->app_id, "400"));
-    assert(!strcmp(p1->userdata, "portal-userdata") && p1->layout == RT_IOS_LAYOUT_PORTAL2);
-    assert(p1->back_taps && !strcmp(p1->cvar_interface, "VEngineCvar004") && p1->find_command_base == 10);
-    assert(!strcmp(hl2->mod, "hl2_complete") && !strcmp(hl2->app_id, "220"));
-    assert(!strcmp(hl2->userdata, "hl2-userdata") && hl2->layout == RT_IOS_LAYOUT_HL2);
-    assert(!hl2->back_taps && !strcmp(hl2->cvar_interface, "VEngineCvar004") && hl2->find_command_base == 10);
+    assert(p1 != p2 && !strcmp(p1->profile->mod, "portal") && !strcmp(p1->profile->app_id, "400"));
+    assert(!strcmp(p1->profile->userdata, "portal-userdata") && p1->layout == RT_IOS_LAYOUT_PORTAL2);
+    assert(p1->back_taps && !strcmp(p1->profile->cvar_interface, "VEngineCvar004") && p1->profile->find_command_base == 10);
+    assert(!strcmp(hl2->profile->mod, "hl2_complete") && !strcmp(hl2->profile->app_id, "220"));
+    assert(!strcmp(hl2->profile->userdata, "hl2-userdata") && hl2->layout == RT_IOS_LAYOUT_HL2);
+    assert(!hl2->back_taps && !strcmp(hl2->profile->cvar_interface, "VEngineCvar004") && hl2->profile->find_command_base == 10);
     // Portal 2 : dossier des installations existantes, tapes au dos, ICvar connu.
-    assert(!strcmp(p2->userdata, "portal2-userdata") && !strcmp(p2->app_id, "620") && p2->back_taps);
-    assert(!strcmp(p2->cvar_interface, "VEngineCvar007") && p2->find_command_base == 13);
+    assert(!strcmp(p2->profile->userdata, "portal2-userdata") && !strcmp(p2->profile->app_id, "620") && p2->back_taps);
+    assert(!strcmp(p2->profile->cvar_interface, "VEngineCvar007") && p2->profile->find_command_base == 13);
     // Builds d'avant la clé P2Game, ou valeur inconnue : Portal 2.
     assert(rt_ios_game_named(NULL) == p2 && rt_ios_game_named("") == p2 && rt_ios_game_named("ep2") == p2);
     assert(rt_ios_current_game() == p2);   // hors iOS

@@ -58,6 +58,7 @@
 #include "touch_test.h"
 #include "lifecycle_ios.h"
 #include "scene_ios.h"
+#include "lan_ui.h"
 
 int rt_ios_game_ui_visible(void);   // game_state.c
 extern _Atomic unsigned long rt_ios_frames;  // gl_ios.m : images présentées
@@ -334,7 +335,7 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
     CFTimeInterval now = CACurrentMediaTime();
     // App inactive (lifecycle_ios.m, pause servant la boucle d'UIKit) : comme en
     // menu, doigts relâchés et plus aucune entrée envoyée au jeu.
-    BOOL ui = rt_ios_game_ui_visible() != 0 || rt_ios_app_state();
+    BOOL ui = rt_ios_game_ui_visible() != 0 || rt_ios_app_state() || rt_ios_lan_panel_open();
     if (ui != menu) {
         menu = ui;
         if (menu) [self releaseAll];
@@ -363,6 +364,7 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
         haptic_prepare();
     }
     if (host.subviews.lastObject != self) [host bringSubviewToFront:self];
+    rt_ios_lan_ui_bring_to_front();
     if (!CGRectEqualToRect(self.frame, host.bounds)) { self.frame = host.bounds; [self invalidateLayout]; }
     [self renderIfNeeded];
     if (trackpad) return;   // trackpad : mouvements envoyés au glissement (touchesMoved)
