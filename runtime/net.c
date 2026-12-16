@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -231,14 +232,90 @@ static int read_socket_option(CPU *c, int fd, int level, int name, uint32_t valu
     return 0;
 }
 
+// Score an IPv4 address that belongs to a local UP interface, with the same
+// preference as the LAN UI (private > link-local, en* > other interfaces).
+// Source resolves its own hostname to pick net_local_adr; choosing a private
+// interface avoids sv_lan rejecting LAN clients when macOS mDNS also returns
+// a 169.254 link-local address.
+static int ipv4_interface_score(const char *ifname, uint32_t addr) {
+    if (!addr || (addr >> 24) == 127 || (addr >> 24) == 0) return -1; // loopback / unspecified
+    int score;
+    if ((addr >> 16) == 0xa9fe) score = 0;                          // 169.254 link-local
+    else if ((addr >> 24) == 10 || (addr >> 16) == 0xc0a8 ||
+             (addr >> 20) == 0xac1) score = 10;                    // private LAN
+    else score = 3;
+    if (!strncmp(ifname, "en", 2)) score += 2;
+    if (!strcmp(ifname, "en0")) score += 1;
+    return score;
+}
+
+static int local_address_score(const struct in_addr *address) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return -1;
+    int best = -1;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)i->ifa_addr;
+        if (memcmp(&sin->sin_addr, address, 4)) continue;
+        int score = ipv4_interface_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
+        if (score > best) best = score;
+    }
+    freeifaddrs(list);
+    return best;
+}
+
+static int best_local_address(struct in_addr *out) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return 0;
+    int best = -1, found = 0;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)i->ifa_addr;
+        int score = ipv4_interface_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
+        if (score > best) {
+            best = score;
+            *out = sin->sin_addr;
+            found = 1;
+        }
+    }
+    freeifaddrs(list);
+    return found;
+}
+
+static int local_hostname(const char *name) {
+    if (!name || !*name) return 1;
+    char host[256];
+    if (gethostname(host, sizeof(host))) return 0;
+    host[sizeof(host) - 1] = 0;
+    if (!strcmp(name, "localhost") || !strcasecmp(name, host)) return 1;
+    const char *h = host, *n = name;
+    size_t hl = strlen(h), nl = strlen(n);
+    if (hl > 6 && !strcasecmp(h + hl - 6, ".local")) hl -= 6;
+    if (nl > 6 && !strcasecmp(n + nl - 6, ".local")) nl -= 6;
+    return hl == nl && !strncasecmp(h, n, hl);
+}
+
 static uint32_t hostent_buffer, hostent_size;
 static int lookup_host(CPU *c, const char *name) {
     struct addrinfo hints = {0}, *list = NULL;
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_CANONNAME;
     int error = RT_BLOCKING(getaddrinfo(name, NULL, &hints, &list));
     if (error) return -1; // h_errno n'est pas exposé (pas d'import __h_errno_location)
-    size_t count = 0;
-    for (struct addrinfo *i = list; i; i = i->ai_next) if (i->ai_family == AF_INET) ++count;
+    size_t resolved = 0;
+    for (struct addrinfo *i = list; i; i = i->ai_next) if (i->ai_family == AF_INET) ++resolved;
+    struct in_addr extra = {0};
+    int have_extra = 0;
+    size_t count = resolved;
+    if (local_hostname(name) && best_local_address(&extra)) {
+        int present = 0;
+        for (struct addrinfo *i = list; i && !present; i = i->ai_next) {
+            if (i->ai_family != AF_INET) continue;
+            if (!memcmp(&((struct sockaddr_in *)i->ai_addr)->sin_addr, &extra, 4)) present = 1;
+        }
+        if (!present && resolved < 64) { have_extra = 1; ++count; }
+    }
     const char *canonical = list && list->ai_canonname ? list->ai_canonname : name;
     size_t name_size = strlen(canonical) + 1;
     // struct hostent i386 : h_name, h_aliases, h_addrtype, h_length, h_addr_list (20 octets),
@@ -252,11 +329,47 @@ static int lookup_host(CPU *c, const char *name) {
     uint32_t base = hostent_buffer, aliases = base + 20, addresses = aliases + 4;
     uint32_t data = addresses + 4 * ((uint32_t)count + 1), text = data + 4 * (uint32_t)count;
     W32(aliases, 0);
+    struct in_addr ordered[64];
+    int scores[64];
     size_t index = 0;
-    for (struct addrinfo *i = list; i; i = i->ai_next) {
-        if (i->ai_family != AF_INET) continue;
-        memcpy(GPTR(data + 4 * (uint32_t)index), &((struct sockaddr_in *)i->ai_addr)->sin_addr, 4);
-        W32(addresses + 4 * (uint32_t)index, data + 4 * (uint32_t)index); ++index;
+    if (count <= 64) {
+        for (struct addrinfo *i = list; i; i = i->ai_next) {
+            if (i->ai_family != AF_INET) continue;
+            ordered[index] = ((struct sockaddr_in *)i->ai_addr)->sin_addr;
+            scores[index] = local_address_score(&ordered[index]);
+            ++index;
+        }
+        if (have_extra) {
+            ordered[index] = extra;
+            scores[index] = local_address_score(&extra);
+            ++index;
+        }
+        // Stable insertion sort, best local interface first.
+        for (size_t i = 1; i < index; ++i) {
+            struct in_addr address = ordered[i];
+            int score = scores[i];
+            size_t j = i;
+            while (j > 0 && scores[j - 1] < score) {
+                ordered[j] = ordered[j - 1];
+                scores[j] = scores[j - 1];
+                --j;
+            }
+            ordered[j] = address;
+            scores[j] = score;
+        }
+    }
+    index = 0;
+    if (count <= 64) {
+        for (; index < count; ++index) {
+            memcpy(GPTR(data + 4 * (uint32_t)index), &ordered[index], 4);
+            W32(addresses + 4 * (uint32_t)index, data + 4 * (uint32_t)index);
+        }
+    } else {
+        for (struct addrinfo *i = list; i; i = i->ai_next) {
+            if (i->ai_family != AF_INET) continue;
+            memcpy(GPTR(data + 4 * (uint32_t)index), &((struct sockaddr_in *)i->ai_addr)->sin_addr, 4);
+            W32(addresses + 4 * (uint32_t)index, data + 4 * (uint32_t)index); ++index;
+        }
     }
     W32(addresses + 4 * (uint32_t)count, 0);
     memcpy(GPTR(text), canonical, name_size);

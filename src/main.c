@@ -1,5 +1,6 @@
 #include "modules.h"
 #include "game_data.h"
+#include "game_profile.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,9 @@
 // Programme principal du jeu (tools/games.py) ; build_game.py le définit.
 #ifndef RT_GAME_PROGRAM
 #define RT_GAME_PROGRAM "portal2_linux"
+#endif
+#ifndef RT_GAME_NAME
+#define RT_GAME_NAME "portal2"
 #endif
 
 static uint32_t guest_string(const char *value) {
@@ -42,6 +46,7 @@ static int wants_d3d9(int first, int argc, char **argv) {
 
 int main(int argc, char **argv) {
     const char *program_name = RT_GAME_PROGRAM;
+    rt_game_profile_set_current(RT_GAME_NAME);
     // Qualité de service d'un jeu au premier plan : sans elle (lancé depuis un
     // terminal), macOS place souvent le thread principal sur un cœur économie
     // (cadence bimodale mesurée : ~200 ou ~240 images/s selon les lancements).
@@ -63,6 +68,7 @@ int main(int argc, char **argv) {
     int map_tool = !strcmp(program_name, "vbsp_linux") || !strcmp(program_name, "vvis_dll.so") || !strcmp(program_name, "vrad_dll.so");
     rt_paths_set_program(program_name);
     if (linux && user && rt_paths_init(game, linux, user)) { perror("game paths"); return 2; }
+    if (linux && user) rt_paths_install_client_dll_stub(rt_game_profile_current()->mod);
     if (rt_validate_game_data(program_name, game, stderr)) return 2;
     if (check_data) return 0;
     if (rt_init() || rt_load_images(images) || rt_map(0x70000000, 0x800000)) {

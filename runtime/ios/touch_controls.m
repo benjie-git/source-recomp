@@ -58,6 +58,7 @@
 #include "touch_test.h"
 #include "lifecycle_ios.h"
 #include "scene_ios.h"
+#include "lan_ui.h"
 
 int rt_ios_game_ui_visible(void);   // game_state.c
 static _Atomic int pointer_active;
@@ -353,7 +354,7 @@ static BOOL pointing_input_attached(void) {
     CFTimeInterval now = CACurrentMediaTime();
     // App inactive (lifecycle_ios.m, pause servant la boucle d'UIKit) : comme en
     // menu, doigts relâchés et plus aucune entrée envoyée au jeu.
-    BOOL ui = rt_ios_game_ui_visible() != 0 || rt_ios_app_state();
+    BOOL ui = rt_ios_game_ui_visible() != 0 || rt_ios_app_state() || rt_ios_lan_panel_open();
     if (ui != menu) {
         menu = ui;
         if (menu) [self releaseAll];
@@ -382,6 +383,7 @@ static BOOL pointing_input_attached(void) {
         haptic_prepare();
     }
     if (host.subviews.lastObject != self) [host bringSubviewToFront:self];
+    rt_ios_lan_ui_bring_to_front();
     if (!CGRectEqualToRect(self.frame, host.bounds)) { self.frame = host.bounds; [self invalidateLayout]; }
     [self renderIfNeeded];
     if (trackpad) return;   // trackpad : mouvements envoyés au glissement (touchesMoved)
@@ -788,21 +790,25 @@ static void backtap_touches(NSSet<UITouch *> *touches) {
                       regionForRequest:(UIPointerRegionRequest *)request
                          defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
     (void)interaction; (void)defaultRegion;
-    if (request) atomic_store(&pointer_active, 1);
-    if (request && !SDL_HasGCMouse() && !menu) {
+    if (request) {
+        atomic_store(&pointer_active, 1);
         CGPoint p = request.location;
-        if (pointerSeen) {
-            Sint32 dx = (Sint32)lround(p.x - pointerAt.x), dy = (Sint32)lround(p.y - pointerAt.y);
-            if (dx || dy) {
-                SDL_Event e = {0};
-                e.type = SDL_MOUSEMOTION;
-                e.motion.windowID = windowID;
-                e.motion.xrel = dx; e.motion.yrel = dy;
-                SDL_PushEvent(&e);
+        if (!SDL_HasGCMouse() && !menu) {
+            if (pointerSeen) {
+                Sint32 dx = (Sint32)lround(p.x - pointerAt.x), dy = (Sint32)lround(p.y - pointerAt.y);
+                if (dx || dy) {
+                    SDL_Event e = {0};
+                    e.type = SDL_MOUSEMOTION;
+                    e.motion.windowID = windowID;
+                    e.motion.xrel = dx; e.motion.yrel = dy;
+                    SDL_PushEvent(&e);
+                }
             }
+            pointerAt = p;
+            pointerSeen = YES;
+        } else {
+            pointerSeen = NO;
         }
-        pointerAt = p;
-        pointerSeen = YES;
     } else {
         pointerSeen = NO;
     }

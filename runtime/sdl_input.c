@@ -20,6 +20,12 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
+#include "console.h"
+#include "game_state_mac.h"
+void rt_mac_lan_ui_poll(void);
+void rt_mac_lan_ui_toggle(void);
+#endif
 
 #define KIND_JOYSTICK 'SDLJ'
 #define KIND_CONTROLLER 'SDLK'
@@ -402,6 +408,15 @@ uint32_t rt_sdl_game_mouse_buttons(uint32_t buttons) { return buttons & ~rt_sdl_
 
 static void poll_into(CPU *c, uint32_t guest, int *got) {
     SDL_Event event;
+#if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
+    // Mac LAN co-op: drain UI-queued console commands on the game thread,
+    // poll menu visibility at a low rate, and let the AppKit panel update.
+    if (guest) {
+        rt_console_drain(c, 4);
+        rt_mac_game_state_poll(c, SDL_GetTicks64());
+        rt_mac_lan_ui_poll();
+    }
+#endif
     if (!guest) {
         // Simple test de présence : écarter d'abord les événements inconnus de SDL2.
         SDL_PumpEvents();
@@ -442,6 +457,11 @@ static void poll_into(CPU *c, uint32_t guest, int *got) {
     // jeu, qui ne l'associe à rien par défaut.
     if (*got && event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.scancode == SDL_SCANCODE_F3)
         fps_overlay_toggle();
+#if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
+    // F8 opens/closes the LAN panel at any time, including in gameplay.
+    if (*got && event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.scancode == SDL_SCANCODE_F8)
+        rt_mac_lan_ui_toggle();
+#endif
     if (*got) { log_input_event(&event); rt_sdl_event_to_guest(c, &event, guest, 1); }
 }
 

@@ -352,11 +352,15 @@ def main():
         identity += digest(args.pgo_use.read_bytes())
         profile = [f'-fprofile-instr-use={args.pgo_use.resolve()}', '-Wno-profile-instr-unprofiled',
                    '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-missing']
-    runtime_flags = [f'-O{args.runtime_opt or args.opt}', '-g', *WARNINGS, *memory, *profile, '-Iruntime', *HOST_CFLAGS]
+    runtime_flags = [f'-O{args.runtime_opt or args.opt}', '-g', *WARNINGS, *memory, *profile,
+                     '-DRT_MAC_LAN_UI=1', '-Iruntime', *HOST_CFLAGS]
     generated_flags = [f'-O{args.opt}', DEBUG[args.debug], *GENERATED_TUNING, *WARNINGS, *memory, *profile, '-Iruntime']
     sources = build_dir / 'gen/src'
     units = [(str(p), runtime_flags) for p in sorted(RUNTIME.glob('*.c'))]
-    units.append((str(ROOT / 'src/main.c'), [*runtime_flags, f'-DRT_GAME_PROGRAM="{program}"']))
+    mac_ui = runtime_flags + ['-fobjc-arc']
+    units += [(str(p), mac_ui) for p in sorted((ROOT / 'runtime/mac').glob('*.m'))]
+    units.append((str(ROOT / 'src/main.c'),
+                  [*runtime_flags, f'-DRT_GAME_PROGRAM="{program}"', f'-DRT_GAME_NAME="{game["name"]}"']))
     units += [(str(sources / name), generated_flags) for name in sorted(manifest['shards'])]
     units.append((str(sources / 'dispatch.c'), generated_flags))
     units += [(str(p), generated_flags) for p in plugin_sources]

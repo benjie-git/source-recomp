@@ -115,9 +115,11 @@ class IosProfiles(unittest.TestCase):
 
     def c_table(self):
         import re
-        text = (self.ROOT / 'runtime/ios/game_ios.c').read_text()
-        rows = re.findall(r'\{"(\w+)", "(\w+)", "([\w-]+)", "(\d+)", (\d), (\w+), "(\w+)", (\d+)\}', text)
-        return {r[0]: r for r in rows}
+        text = (self.ROOT / 'runtime/game_profile.c').read_text()
+        rows = re.findall(r'\{"(\w+)", "(\w+)", "([\w-]+)", "(\d+)", "(\w+)", (\d+)\}', text)
+        ios = (self.ROOT / 'runtime/ios/game_ios.c').read_text()
+        layouts = {m[0]: (m[1], m[2]) for m in re.findall(r'\{"(\w+)", (\d), (RT_IOS_LAYOUT_\w+)\}', ios)}
+        return {r[0]: (r[0], r[1], r[2], r[3], layouts[r[0]][0], layouts[r[0]][1], r[4], r[5]) for r in rows}
 
     def test_every_game_has_an_ios_profile(self):
         table = self.c_table()
@@ -152,6 +154,9 @@ class IosProfiles(unittest.TestCase):
                 gyro = next(i for i in items if i.get('Key') == 'P2Gyro')
                 self.assertEqual(gyro['DefaultValue'], game == 'hl2')
                 self.assertIn('P2GyroSpeed', keys)
+                self.assertIn('P2LanCoop', keys)
+                lan = next(i for i in items if i.get('Key') == 'P2LanCoop')
+                self.assertFalse(lan['DefaultValue'])
                 if game in ('portal2', 'portal1'):
                     self.assertIn('P2BackTap', keys)
                     self.assertIn('P2PortalButtons', keys)
@@ -165,6 +170,8 @@ class IosProfiles(unittest.TestCase):
         plist = (self.ROOT / 'ios/Info.plist.in').read_text()
         self.assertIn('<key>P2Game</key><string>@GAME@</string>', plist)
         self.assertNotIn('Portal 2', plist)   # the name comes from the profile (@NAME@)
+        self.assertIn('NSBonjourServices', plist)
+        self.assertIn('_p2coop._tcp', plist)
 
 
 if __name__ == '__main__':

@@ -13,6 +13,7 @@
 #include <string.h>
 #include "lifecycle_ios.h"
 #include "scene_ios.h"
+#include "lan_ui.h"
 #include "settings.h"
 
 // Échelle points -> pixels. Sur simulateur (rendu OpenGL ES logiciel,
@@ -247,6 +248,16 @@ static void sync_pointer(SDL_Window *window) {
     // cursor can no longer reach a screen edge). Requested only during gameplay,
     // when a keyboard, mouse/trackpad or pointer hover is present; menus keep
     // the absolute pointer.
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    UIWindow *uiwindow = NULL;
+    UIViewController *controller = nil;
+    BOOL locked = NO;
+    if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_UIKIT && info.info.uikit.window) {
+        uiwindow = info.info.uikit.window;
+        controller = uiwindow.rootViewController;
+        if (@available(iOS 14.0, *)) locked = uiwindow.windowScene.pointerLockState.isLocked;
+    }
     BOOL pointer = mouse || keyboard || rt_ios_pointer_active();
     BOOL want_relative = pointer && !rt_ios_game_ui_visible();
     static int relative = -1;
@@ -261,11 +272,7 @@ static void sync_pointer(SDL_Window *window) {
     // trackpads reported as pointer touches never enable it. Request pointer
     // lock on the SDL view controller directly: it keeps the cursor hidden and
     // gives unbounded relative motion instead of stopping at the screen edge.
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_UIKIT && info.info.uikit.window) {
-        UIWindow *uiwindow = info.info.uikit.window;
-        UIViewController *controller = uiwindow.rootViewController;
+    if (uiwindow && controller) {
         if (@available(iOS 14.0, *)) {
             install_pointer_lock(controller);
             int wanted = want_relative ? 1 : 0;
@@ -274,7 +281,6 @@ static void sync_pointer(SDL_Window *window) {
                 [controller setNeedsUpdateOfPrefersPointerLocked];
             }
             static int logged_lock = -1;
-            BOOL locked = uiwindow.windowScene.pointerLockState.isLocked;
             if ((int)locked != logged_lock) {
                 logged_lock = locked;
                 fprintf(stderr, "[ios] pointer lock %s\n", locked ? "locked" : "unlocked");
@@ -294,6 +300,7 @@ SDL_Window *rt_ios_create_window(const char *title, int x, int y, int w, int h, 
     rt_ios_scene_adopt(window);
     game_window = window;
     rt_ios_touch_controls_attach(window);   // commandes tactiles (touch_controls.m)
+    rt_ios_lan_ui_attach(window);           // LAN co-op (lan_ui.m), au-dessus
     return window;
 }
 void rt_ios_get_window_size(SDL_Window *window, int *w, int *h) {

@@ -262,9 +262,13 @@ Two more Duo details:
   relative mouse movement during gameplay (menus keep SDL's absolute pointer).
   During gameplay pointer lock is requested directly on SDL's view controller
   (SDL only requests it for its `GCMouse` path), so the cursor stays hidden and
-  movement never stops at the screen edge; `touch_controls.m` handles pointer
-  touches through `UIPointerInteraction` for trackpads reported that way;
-  buttons and scroll reach the game in both cases;
+  movement never stops at the screen edge. UIKit only honors pointer lock in a
+  full-screen scene; `UIRequiresFullScreen` was removed because on iPadOS 26+
+  its compatibility mode puts the scene in a scaled, resizable window instead
+  of a full-screen scene (and iPadOS 27 ignores the key anyway). The game
+  follows scene resizes and launches full screen; `touch_controls.m` handles
+  pointer touches through `UIPointerInteraction` for trackpads reported that
+  way; buttons and scroll reach the game in both cases;
 - `apply_layout` always sets the game window to the scene's size (or the top half in
   portrait). UIKit does not always resize it itself: started folded and then
   unfolded, the game stayed in a corner at the outer display's size.
