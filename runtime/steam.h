@@ -37,6 +37,7 @@ uint32_t steam_proxy(CPU *c, void *host, const char *version);
 // (UGCDownload puis UGCRead) et les garde. Un nouveau téléchargement n'est
 // lancé que s'il reste plus de `reserve` octets : sinon UGCDownload rend
 // k_uAPICallInvalid, le jeu passe à la suite et le lancement suivant reprend.
+// Heuristique : ni la taille du fichier ni la fragmentation ne sont connues ici.
 int steam_is_ugc_download(const char *name);   // "STEAMREMOTESTORAGE_INTERFACE_VERSION0xx::UGCDownload"
 uint32_t steam_ugc_reserve(void);              // P2_UGC_HEAP_RESERVE_MB, 256 Mio par défaut
 int steam_ugc_download_allowed(uint32_t headroom, uint32_t reserve);
