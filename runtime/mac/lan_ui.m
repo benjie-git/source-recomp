@@ -154,6 +154,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic) size_t fileCount;
 @property (nonatomic) BOOL infoValid;
 @property (nonatomic) BOOL infoLoaded;
+@property (nonatomic) BOOL builtinHost;   // hosted from TXT record, no HTTP server
 @end
 @implementation P2MacJoinEntry
 @end
@@ -1177,6 +1178,8 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *state = txt_value(txt, @"state");
     NSString *map = txt_value(txt, @"map");
     NSString *udp = txt_value(txt, @"udp");
+    NSString *builtin = txt_value(txt, @"builtin");
+    BOOL isBuiltin = builtin.length && [builtin hasPrefix:@"1"];
     const rt_game_profile *profile = rt_game_profile_current();
     NSString *myGame = [NSString stringWithUTF8String:profile->name];
     NSString *myMod = [NSString stringWithUTF8String:profile->mod];
@@ -1201,7 +1204,19 @@ static void set_host_error(NSString *title, NSString *message) {
     entry.udpPort = udp.length ? udp.intValue : RT_LAN_UDP_PORT_DEFAULT;
     entry.remoteGame = game;
     entry.remoteMod = mod;
+    entry.builtinHost = isBuiltin;
     entry.error = nil;
+    if (isBuiltin) {
+        // Built-in co-op hosts advertise everything in the Bonjour TXT record
+        // and run no HTTP server: both games already have the level data.
+        entry.infoLoaded = YES;
+        entry.infoValid = YES;
+        entry.totalBytes = 0;
+        entry.fileCount = 0;
+        [self rebuildJoinEntries];
+        if (self.selectedJoinEntry == entry) [self updateJoinDetail];
+        return;
+    }
     [self rebuildJoinEntries];
     [self fetchJoinInfo:entry];
 }
@@ -1210,6 +1225,7 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 
 - (void)fetchJoinInfo:(P2MacJoinEntry *)entry {
+    if (entry.builtinHost) return;
     entry.infoLoaded = NO;
     entry.infoValid = NO;
     entry.error = nil;
@@ -1278,10 +1294,17 @@ static void set_host_error(NSString *title, NSString *message) {
         return;
     }
     if (e.infoValid) {
-        self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ — %@\n%@, %zu files, host %@:%d",
-                                            e.name.length ? e.name : e.address,
-                                            e.mapName.length ? e.mapName : @"?",
-                                            format_size(e.totalBytes), e.fileCount, e.address, e.port];
+        if (e.builtinHost) {
+            self.joinDetailLabel.stringValue = [NSString stringWithFormat:
+                @"Selected: %@ — %@\nBuilt-in co-op level: no download needed, host %@ (UDP %d)",
+                e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?",
+                e.address, e.udpPort];
+        } else {
+            self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ — %@\n%@, %zu files, host %@:%d",
+                                                e.name.length ? e.name : e.address,
+                                                e.mapName.length ? e.mapName : @"?",
+                                                format_size(e.totalBytes), e.fileCount, e.address, e.port];
+        }
         self.joinButton.enabled = YES;
     } else if (e.error.length) {
         self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ — %@",
@@ -1302,7 +1325,9 @@ static void set_host_error(NSString *title, NSString *message) {
         alert.messageText = self.hosting ? @"Stop hosting and join?" : @"Leave current game?";
         alert.informativeText = self.hosting
             ? @"This will stop hosting your maps and join the selected host."
-            : @"Downloading this map will disconnect you from the current game and join the host.";
+            : (e.builtinHost
+                ? @"This will disconnect you from the current game and join the built-in co-op host."
+                : @"Downloading this map will disconnect you from the current game and join the host.");
         [alert addButtonWithTitle:@"Download & Join"];
         [alert addButtonWithTitle:@"Cancel"];
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
@@ -1357,6 +1382,8 @@ static int join_cancel_cb(void *ctx) {
     NSString *modRoot = [self computeModRoot];
     NSString *host = [entry.address copy];
     int port = entry.port;
+    BOOL builtinHost = entry.builtinHost;
+    int udpHint = entry.udpPort;
     __weak P2MacLanManager *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2MacLanManager *strong = weakSelf;
@@ -1371,17 +1398,26 @@ static int join_cancel_cb(void *ctx) {
         char err[256] = "";
         rt_lan_manifest fresh;
         rt_lan_manifest_init(&fresh);
-        int rc = rt_lan_client_fetch_info(host.UTF8String, port, &limits, expectGame.UTF8String,
-                                          expectMod.UTF8String, &fresh, &opt, err, sizeof(err));
-        int udpPort = fresh.udp_port > 0 ? fresh.udp_port : RT_LAN_UDP_PORT_DEFAULT;
-        if (rc == 0) {
+        int rc = 0;
+        int udpPort = udpHint > 0 ? udpHint : RT_LAN_UDP_PORT_DEFAULT;
+        if (builtinHost) {
+            // Built-in host: no HTTP manifest or file transfer needed.
             [strong enqueueMain:^{
-                if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Comparing files…";
+                if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Built-in co-op level — waiting for host server…";
             }];
-            rc = rt_lan_client_sync(host.UTF8String, port, modRoot.UTF8String, &fresh, &limits,
-                                    &opt, err, sizeof(err));
+        } else {
+            rc = rt_lan_client_fetch_info(host.UTF8String, port, &limits, expectGame.UTF8String,
+                                          expectMod.UTF8String, &fresh, &opt, err, sizeof(err));
+            if (fresh.udp_port > 0) udpPort = fresh.udp_port;
+            if (rc == 0) {
+                [strong enqueueMain:^{
+                    if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Comparing files…";
+                }];
+                rc = rt_lan_client_sync(host.UTF8String, port, modRoot.UTF8String, &fresh, &limits,
+                                        &opt, err, sizeof(err));
+            }
+            rt_lan_manifest_free(&fresh);
         }
-        rt_lan_manifest_free(&fresh);
         if (rc == 0) {
             [strong enqueueMain:^{
                 if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Waiting for the host to start the map…";

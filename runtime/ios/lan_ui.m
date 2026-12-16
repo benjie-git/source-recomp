@@ -18,6 +18,7 @@
 #include "env_ios.h"
 #include "game_ios.h"
 #include "lan_coop.h"
+#include "lan_library.h"
 #include "lan_ui.h"
 
 extern const char *rt_user_root(void);
@@ -64,12 +65,13 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic) size_t fileCount;
 @property (nonatomic) BOOL infoValid;
 @property (nonatomic) BOOL infoLoaded;
+@property (nonatomic) BOOL builtinHost;   // hosted from TXT record, no HTTP server
 @end
 @implementation P2LanEntry
 - (NSString *)title {
     if (self.error.length) return [NSString stringWithFormat:@"%@ — %@", self.name.length ? self.name : self.address, self.error];
     NSString *map = self.mapName.length ? self.mapName : @"…";
-    NSString *detail = self.infoLoaded ? size_text(self.totalBytes) : @"checking…";
+    NSString *detail = self.builtinHost ? @"built-in · no download" : (self.infoLoaded ? size_text(self.totalBytes) : @"checking…");
     NSString *state = self.state.length ? self.state : @"hosting";
     return [NSString stringWithFormat:@"%@ — %@\n%@ · %@", self.name.length ? self.name : self.address, map, state, detail];
 }
@@ -80,11 +82,28 @@ static NSString *size_text(uint64_t bytes) {
     _Atomic int _cancelFlag;
     _Atomic int _joining;
     int _generation;
+    rt_lan_library _library;
 }
 @property (nonatomic, strong) UIButton *overlayButton;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) UIStackView *contentStack;
+@property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) UIStackView *hostStack;
+@property (nonatomic, strong) UIScrollView *hostListScroll;
+@property (nonatomic, strong) UIStackView *hostEntriesStack;
+@property (nonatomic, strong) UILabel *hostSummaryLabel;
+@property (nonatomic, strong) UILabel *hostStatusLabel;
+@property (nonatomic, strong) UIButton *hostButton;
+@property (nonatomic, strong) UIButton *stopHostButton;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *hostChecked;
+@property (nonatomic, strong) NSMutableArray<UIView *> *joinViews;
+@property (nonatomic, strong) UIScrollView *entriesScroll;
+@property (nonatomic, strong) UIStackView *joinActions;
+@property (nonatomic, strong) NSNetService *hostService;
+@property (nonatomic, copy) NSString *hostLocalIP;
+@property (nonatomic) BOOL hosting;
+@property (nonatomic) BOOL panelShowsHost;
 @property (nonatomic, strong) UIStackView *entriesStack;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
@@ -106,10 +125,13 @@ static NSString *size_text(uint64_t bytes) {
     if (self) {
         self.backgroundColor = UIColor.clearColor;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        memset(&_library, 0, sizeof(_library));
         self.entries = [NSMutableArray array];
         self.services = [NSMutableDictionary dictionary];
+        self.hostChecked = [NSMutableArray array];
+        self.joinViews = [NSMutableArray array];
         self.overlayButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [self.overlayButton setTitle:@"Join LAN Game" forState:UIControlStateNormal];
+        [self.overlayButton setTitle:@"LAN Co-op" forState:UIControlStateNormal];
         [self.overlayButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         self.overlayButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
         self.overlayButton.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.72];
@@ -125,6 +147,14 @@ static NSString *size_text(uint64_t bytes) {
         self.hidden = YES;
     }
     return self;
+}
+
+- (void)dealloc {
+    if (self.hostService) {
+        [self.hostService stop];
+        [self.hostService removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    }
+    rt_lan_library_free(&_library);
 }
 
 - (UILabel *)label:(NSString *)text size:(CGFloat)size bold:(BOOL)bold color:(UIColor *)color {
@@ -172,7 +202,7 @@ static NSString *size_text(uint64_t bytes) {
     UIStackView *header = [UIStackView new];
     header.axis = UILayoutConstraintAxisHorizontal;
     header.alignment = UIStackViewAlignmentCenter;
-    UILabel *title = [self label:@"Join LAN Game" size:18 bold:YES color:nil];
+    UILabel *title = [self label:@"LAN Co-op" size:18 bold:YES color:nil];
     self.closeButton = [self button:@"Close" action:@selector(closePanel:)];
     self.closeButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [header addArrangedSubview:title];
@@ -181,13 +211,22 @@ static NSString *size_text(uint64_t bytes) {
     [stack addArrangedSubview:header];
     [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
 
-    self.statusLabel = [self label:@"Looking for nearby Macs…" size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
+    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"Host", @"Join"]];
+    self.modeControl.selectedSegmentIndex = 0;
+    [self.modeControl addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:self.modeControl];
+    [self.modeControl.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    [self buildHostViewsInStack:stack];
+
+    self.statusLabel = [self label:@"Looking for nearby hosts…" size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
     [stack addArrangedSubview:self.statusLabel];
 
     self.entriesStack = [UIStackView new];
     self.entriesStack.axis = UILayoutConstraintAxisVertical;
     self.entriesStack.spacing = 4;
     UIScrollView *listScroll = [UIScrollView new];
+    self.entriesScroll = listScroll;
     listScroll.layer.cornerRadius = 8;
     listScroll.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
     [listScroll addSubview:self.entriesStack];
@@ -223,6 +262,10 @@ static NSString *size_text(uint64_t bytes) {
     [actions addArrangedSubview:self.cancelButton];
     [stack addArrangedSubview:actions];
     [actions.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    self.joinActions = actions;
+    self.joinViews = [NSMutableArray arrayWithObjects:self.statusLabel, self.entriesScroll,
+                      self.detailLabel, self.progressView, self.joinActions, nil];
+    [self showHostPanel:YES];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.scroll.leadingAnchor constraintEqualToAnchor:p.leadingAnchor constant:14],
@@ -245,6 +288,66 @@ static NSString *size_text(uint64_t bytes) {
     prefH.active = YES;
     [p.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-24].active = YES;
     [p.heightAnchor constraintLessThanOrEqualToAnchor:self.heightAnchor constant:-24].active = YES;
+}
+
+- (void)buildHostViewsInStack:(UIStackView *)stack {
+    UIStackView *host = [UIStackView new];
+    host.axis = UILayoutConstraintAxisVertical;
+    host.spacing = 8;
+    self.hostStack = host;
+    [stack addArrangedSubview:host];
+    [host.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    UIStackView *top = [UIStackView new];
+    top.axis = UILayoutConstraintAxisHorizontal;
+    top.alignment = UIStackViewAlignmentCenter;
+    top.spacing = 8;
+    UILabel *title = [self label:@"Built-in co-op maps" size:13 bold:YES color:nil];
+    UIButton *refresh = [self button:@"Refresh" action:@selector(hostRefreshTapped:)];
+    refresh.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [top addArrangedSubview:title];
+    [top addArrangedSubview:[UIView new]];
+    [top addArrangedSubview:refresh];
+    [host addArrangedSubview:top];
+    [top.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
+
+    self.hostListScroll = [UIScrollView new];
+    self.hostListScroll.layer.cornerRadius = 8;
+    self.hostListScroll.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
+    self.hostEntriesStack = [UIStackView new];
+    self.hostEntriesStack.axis = UILayoutConstraintAxisVertical;
+    self.hostEntriesStack.spacing = 4;
+    self.hostEntriesStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.hostListScroll addSubview:self.hostEntriesStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.hostEntriesStack.leadingAnchor constraintEqualToAnchor:self.hostListScroll.leadingAnchor constant:4],
+        [self.hostEntriesStack.trailingAnchor constraintEqualToAnchor:self.hostListScroll.trailingAnchor constant:-4],
+        [self.hostEntriesStack.topAnchor constraintEqualToAnchor:self.hostListScroll.topAnchor constant:4],
+        [self.hostEntriesStack.bottomAnchor constraintEqualToAnchor:self.hostListScroll.bottomAnchor constant:-4],
+        [self.hostEntriesStack.widthAnchor constraintEqualToAnchor:self.hostListScroll.widthAnchor constant:-8],
+        [self.hostListScroll.heightAnchor constraintEqualToConstant:210],
+    ]];
+    [host addArrangedSubview:self.hostListScroll];
+    [self.hostListScroll.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
+
+    self.hostSummaryLabel = [self label:@"Offered: 0 built-in maps" size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
+    [host addArrangedSubview:self.hostSummaryLabel];
+
+    UIStackView *buttons = [UIStackView new];
+    buttons.axis = UILayoutConstraintAxisHorizontal;
+    buttons.spacing = 8;
+    self.hostButton = [self button:@"Host selected" action:@selector(hostTapped:)];
+    self.hostButton.enabled = NO;
+    self.stopHostButton = [self button:@"Stop hosting" action:@selector(stopHostTapped:)];
+    self.stopHostButton.hidden = YES;
+    [buttons addArrangedSubview:self.hostButton];
+    [buttons addArrangedSubview:self.stopHostButton];
+    [host addArrangedSubview:buttons];
+    [buttons.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
+
+    self.hostStatusLabel = [self label:@"Not hosting." size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
+    [host addArrangedSubview:self.hostStatusLabel];
+    [self.hostStatusLabel.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
 }
 
 - (void)layoutSubviews {
@@ -288,9 +391,10 @@ static NSString *size_text(uint64_t bytes) {
     self.progressView.hidden = YES;
     self.cancelButton.hidden = YES;
     self.closeButton.enabled = YES;
-    self.statusLabel.text = @"Looking for nearby Macs…";
-    [self startBrowsing];
-    [self rebuildEntries];
+    self.statusLabel.text = @"Looking for nearby hosts…";
+    [self.modeControl setSelectedSegmentIndex:0];
+    [self showHostPanel:YES];
+    [self hostRefreshTapped:nil];
 }
 
 - (void)closePanel:(id)sender {
@@ -301,7 +405,11 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)handleEnterKey {
     if (!self.panelOpen) return;
-    if (self.joinButton.enabled) [self joinTapped:self.joinButton];
+    if (self.panelShowsHost) {
+        if (self.hostButton.enabled) [self hostTapped:self.hostButton];
+    } else if (self.joinButton.enabled) {
+        [self joinTapped:self.joinButton];
+    }
 }
 
 - (void)handleEscapeKey {
@@ -318,6 +426,215 @@ static NSString *size_text(uint64_t bytes) {
     self.progressView.progress = 0;
     self.progressView.hidden = YES;
     [self stopBrowsing];
+}
+
+- (void)showHostPanel:(BOOL)showHost {
+    self.panelShowsHost = showHost;
+    self.hostStack.hidden = !showHost;
+    for (UIView *v in self.joinViews) v.hidden = showHost;
+    if (self.panelOpen) {
+        if (showHost) {
+            [self stopBrowsing];
+        } else {
+            [self rebuildEntries];
+            [self startBrowsing];
+        }
+    }
+}
+
+- (void)modeChanged:(id)sender {
+    (void)sender;
+    [self showHostPanel:self.modeControl.selectedSegmentIndex == 0];
+}
+
+- (NSString *)hostModRoot {
+    const rt_ios_game *game = rt_ios_current_game();
+    const char *user = rt_user_root();
+    if (!game || !game->profile || !user || !*user) return @"";
+    return [NSString stringWithFormat:@"%s/%s", user, game->profile->mod];
+}
+
+- (void)hostRefreshTapped:(id)sender {
+    (void)sender;
+    self.hostChecked = [NSMutableArray array];
+    // Ensure the user overlay exists: rt_lan_library_scan requires a real
+    // mod_root path even for built-in VPK maps.
+    NSString *modRoot = [self hostModRoot];
+    if (modRoot.length)
+        [[NSFileManager defaultManager] createDirectoryAtPath:modRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    rt_lan_scan_options opt = {
+        .mod_root = modRoot.UTF8String,
+        .workshop_root = NULL,
+        .show_all = 0,
+        .include_builtin = 1,
+        .builtin_only = 1,
+    };
+    rt_lan_library next;
+    memset(&next, 0, sizeof(next));
+    char err[256] = "";
+    int rc = modRoot.length ? rt_lan_library_scan(&next, &opt, err, sizeof(err)) : -1;
+    if (rc < 0) {
+        if (!err[0]) snprintf(err, sizeof(err), "user storage unavailable");
+        fprintf(stderr, "[lan] built-in map scan failed: %s\n", err);
+        self.hostStatusLabel.text = [NSString stringWithFormat:@"Map scan failed: %s", err];
+        [self rebuildHostEntries];
+        [self updateHostSummary];
+        return;
+    }
+    rt_lan_library_free(&_library);
+    _library = next;
+    for (size_t i = 0; i < _library.count; ++i) [self.hostChecked addObject:@(0)];
+    [self rebuildHostEntries];
+    [self updateHostSummary];
+}
+
+- (void)rebuildHostEntries {
+    for (UIView *v in [self.hostEntriesStack.arrangedSubviews copy]) {
+        [self.hostEntriesStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    if (!_library.count) {
+        UILabel *l = [self label:@"No built-in co-op maps found." size:13 bold:NO color:[UIColor colorWithWhite:0.7 alpha:1]];
+        l.textAlignment = NSTextAlignmentCenter;
+        [self.hostEntriesStack addArrangedSubview:l];
+        return;
+    }
+    for (size_t i = 0; i < _library.count; ++i) {
+        const rt_lan_map *m = &_library.maps[i];
+        BOOL on = i < self.hostChecked.count && self.hostChecked[i].boolValue;
+        NSString *display = m->title[0] ? [NSString stringWithUTF8String:m->title] : [NSString stringWithUTF8String:m->name];
+        NSString *pack = m->pack[0] ? [NSString stringWithFormat:@"%@", [NSString stringWithUTF8String:m->pack]] : @"";
+        NSString *title = pack.length
+            ? [NSString stringWithFormat:@"%@  %@\n    %@", on ? @"☑" : @"☐", display, pack]
+            : [NSString stringWithFormat:@"%@  %@", on ? @"☑" : @"☐", display];
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        [b setTitle:title forState:UIControlStateNormal];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:13];
+        b.titleLabel.numberOfLines = 2;
+        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        b.contentEdgeInsets = UIEdgeInsetsMake(5, 8, 5, 8);
+        b.backgroundColor = on ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.05];
+        b.layer.cornerRadius = 6;
+        b.tag = (NSInteger)i;
+        [b addTarget:self action:@selector(hostRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [self.hostEntriesStack addArrangedSubview:b];
+        [b.widthAnchor constraintEqualToAnchor:self.hostEntriesStack.widthAnchor].active = YES;
+    }
+}
+
+- (void)hostRowTapped:(UIButton *)sender {
+    NSInteger i = sender.tag;
+    if (i < 0 || (NSUInteger)i >= self.hostChecked.count) return;
+    self.hostChecked[i] = @(self.hostChecked[i].boolValue ? 0 : 1);
+    [self rebuildHostEntries];
+    [self updateHostSummary];
+}
+
+- (void)updateHostSummary {
+    size_t selected = 0;
+    for (size_t i = 0; i < self.hostChecked.count; ++i)
+        if (self.hostChecked[i].boolValue) ++selected;
+    self.hostSummaryLabel.text = [NSString stringWithFormat:@"Offered: %zu built-in map%s", selected, selected == 1 ? "" : "s"];
+    BOOL canHost = selected > 0 && !self.hosting;
+    self.hostButton.enabled = canHost;
+    self.hostButton.hidden = self.hosting;
+    self.stopHostButton.hidden = !self.hosting;
+}
+
+- (void)hostTapped:(id)sender {
+    (void)sender;
+    if (self.hosting) return;
+    NSInteger idx = -1;
+    for (NSUInteger i = 0; i < self.hostChecked.count; ++i) {
+        if (self.hostChecked[i].boolValue) { idx = (NSInteger)i; break; }
+    }
+    if (idx < 0 || (size_t)idx >= _library.count) {
+        self.hostStatusLabel.text = @"Tick at least one built-in co-op level first.";
+        return;
+    }
+    const rt_lan_map *m = &_library.maps[idx];
+    NSString *mapName = [NSString stringWithUTF8String:m->name];
+    NSString *mapDisplay = m->title[0] ? [NSString stringWithUTF8String:m->title] : mapName;
+    if (!rt_ios_game_ui_visible()) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Start hosting?"
+            message:@"This will leave your current game and start the selected co-op level."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        NSString *mapNameCopy = mapName;
+        NSString *mapDisplayCopy = mapDisplay;
+        __weak P2LanOverlayView *weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"Start hosting" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) { (void)a; [weakSelf beginHostingMap:mapNameCopy display:mapDisplayCopy]; }]];
+        UIViewController *vc = self.window.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        [vc presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self beginHostingMap:mapName display:mapDisplay];
+}
+
+- (void)beginHostingMap:(NSString *)mapName display:(NSString *)mapDisplay {
+    if (self.hosting || !mapName.length) return;
+    char ip[64] = "0.0.0.0";
+    rt_lan_local_ip(ip, sizeof(ip));
+    self.hostLocalIP = [NSString stringWithUTF8String:ip];
+    const rt_ios_game *game = rt_ios_current_game();
+    const rt_game_profile *profile = game->profile;
+    NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad"];
+    NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:RT_LAN_UDP_PORT_DEFAULT];
+    NSDictionary *txt = @{
+        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
+        @"game": [[NSString stringWithUTF8String:profile->name] dataUsingEncoding:NSUTF8StringEncoding],
+        @"mod": [[NSString stringWithUTF8String:profile->mod] dataUsingEncoding:NSUTF8StringEncoding],
+        @"state": [@"hosting" dataUsingEncoding:NSUTF8StringEncoding],
+        @"map": [mapDisplay dataUsingEncoding:NSUTF8StringEncoding],
+        @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
+        @"ip": [self.hostLocalIP dataUsingEncoding:NSUTF8StringEncoding],
+        @"builtin": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
+    };
+    NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
+    if (txtData) [service setTXTRecordData:txtData];
+    service.delegate = self;
+    [service scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    [service publish];
+    self.hostService = service;
+    self.hosting = YES;
+    fprintf(stderr, "[lan] hosting built-in co-op map %s as %s (%s, UDP %d)\n",
+            mapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
+    self.hostStatusLabel.text = [NSString stringWithFormat:
+        @"Hosting %@ on %@ (LAN UDP %d).\nBuilt-in co-op level: no HTTP server or file transfer is needed. The other device joins via LAN Co-op > Join. Tap Stop hosting to end the session.",
+        mapDisplay, self.hostLocalIP, RT_LAN_UDP_PORT_DEFAULT];
+    [self updateHostSummary];
+    // Portal 2 chooses co-op from the mp_coop_ prefix; force *mp as well and
+    // keep the listen server waiting for the second player.
+    rt_console_queue_command("sv_allowdownload", "0");
+    rt_console_queue_command("sv_lan", "1");
+    rt_console_queue_command("sv_cheats", "1");
+    rt_console_queue_command("mp_wait_for_other_player_notconnecting_timeout", "600");
+    rt_console_queue_command("mp_wait_for_other_player_timeout", "600");
+    char mapArg[512];
+    snprintf(mapArg, sizeof(mapArg), "%s *mp", mapName.UTF8String);
+    rt_console_queue_command("map", mapArg);
+    [self hidePanel];
+}
+
+- (void)stopHostTapped:(id)sender {
+    (void)sender;
+    [self stopHosting];
+}
+
+- (void)stopHosting {
+    if (self.hostService) {
+        [self.hostService stop];
+        [self.hostService removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        self.hostService.delegate = nil;
+        self.hostService = nil;
+    }
+    if (self.hosting) rt_console_queue_command("sv_lan", "0");
+    self.hosting = NO;
+    self.hostStatusLabel.text = @"Not hosting.";
+    [self updateHostSummary];
 }
 
 - (void)startBrowsing {
@@ -386,6 +703,21 @@ static int address_score(uint32_t ip) {
     return 2;
 }
 
+- (void)netServiceDidPublish:(NSNetService *)sender {
+    if (sender == self.hostService)
+        fprintf(stderr, "[lan] Bonjour published built-in host: %s (%s, UDP %d)\n",
+                sender.name.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
+}
+- (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)errorDict {
+    fprintf(stderr, "[lan] Bonjour publish failed: %s\n", errorDict.description.UTF8String);
+    if (sender == self.hostService) {
+        NSString *msg = [NSString stringWithFormat:@"Bonjour publish failed: %@", errorDict.description];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            P2LanOverlayView *v = self;
+            if (v && v.hosting) v.hostStatusLabel.text = msg;
+        });
+    }
+}
 - (void)netServiceDidResolveAddress:(NSNetService *)sender {
     NSString *address = nil;
     int bestScore = -1;
@@ -425,6 +757,8 @@ static int address_score(uint32_t ip) {
     NSString *state = txt_value(txt, @"state");
     NSString *map = txt_value(txt, @"map");
     NSString *udp = txt_value(txt, @"udp");
+    NSString *builtin = txt_value(txt, @"builtin");
+    BOOL isBuiltin = builtin.length && [builtin hasPrefix:@"1"];
     const rt_game_profile *profile = rt_ios_current_game()->profile;
     NSString *myGame = [NSString stringWithUTF8String:profile->name];
     NSString *myMod = [NSString stringWithUTF8String:profile->mod];
@@ -449,7 +783,19 @@ static int address_score(uint32_t ip) {
     entry.udpPort = udp.length ? udp.intValue : RT_LAN_UDP_PORT_DEFAULT;
     entry.remoteGame = game;
     entry.remoteMod = mod;
+    entry.builtinHost = isBuiltin;
     entry.error = nil;
+    if (isBuiltin) {
+        // Built-in co-op hosts advertise the level in TXT and run no HTTP
+        // server; both games already have the map data.
+        entry.infoLoaded = YES;
+        entry.infoValid = YES;
+        entry.totalBytes = 0;
+        entry.fileCount = 0;
+        [self rebuildEntries];
+        [self updateDetail];
+        return;
+    }
     [self rebuildEntries];
     [self updateDetail];
     [self fetchInfoForEntry:entry];
@@ -460,6 +806,7 @@ static int address_score(uint32_t ip) {
 }
 
 - (void)fetchInfoForEntry:(P2LanEntry *)entry {
+    if (entry.builtinHost) return;
     entry.infoLoaded = NO;
     entry.infoValid = NO;
     entry.error = nil;
@@ -551,9 +898,16 @@ static int address_score(uint32_t ip) {
         return;
     }
     if (e.infoValid) {
-        self.detailLabel.text = [NSString stringWithFormat:@"Selected: %@ — %@\n%@, %zu files, host %@:%d",
-                                 e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?",
-                                 size_text(e.totalBytes), e.fileCount, e.address, e.port];
+        if (e.builtinHost) {
+            self.detailLabel.text = [NSString stringWithFormat:
+                @"Selected: %@ — %@\nBuilt-in co-op level: no download needed, host %@ (UDP %d)",
+                e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?",
+                e.address, e.udpPort];
+        } else {
+            self.detailLabel.text = [NSString stringWithFormat:@"Selected: %@ — %@\n%@, %zu files, host %@:%d",
+                                     e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?",
+                                     size_text(e.totalBytes), e.fileCount, e.address, e.port];
+        }
         self.joinButton.enabled = !atomic_load(&_joining);
     } else if (e.error.length) {
         self.detailLabel.text = [NSString stringWithFormat:@"Selected: %@ — %@", e.name.length ? e.name : e.address, e.error];
@@ -676,6 +1030,8 @@ static int host_udp_ready(const char *host, int port) {
     if (user && *user) snprintf(modRoot, sizeof(modRoot), "%s/%s", user, profile->mod);
     NSString *host = [entry.address copy];
     int port = entry.port;
+    BOOL builtinHost = entry.builtinHost;
+    int udpHint = entry.udpPort;
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
     NSString *modRootString = [NSString stringWithUTF8String:modRoot];
@@ -692,19 +1048,27 @@ static int host_udp_ready(const char *host, int port) {
         opt.ctx = (__bridge void *)strong;
         char err[256] = "";
         int rc = 0;
-        rt_lan_manifest fresh;
-        rt_lan_manifest_init(&fresh);
-        rc = rt_lan_client_fetch_info(host.UTF8String, port, &limits, expectGame.UTF8String, expectMod.UTF8String,
-                                      &fresh, &opt, err, sizeof(err));
-        int udpPort = fresh.udp_port > 0 ? fresh.udp_port : RT_LAN_UDP_PORT_DEFAULT;
-        if (rc == 0) {
+        int udpPort = udpHint > 0 ? udpHint : RT_LAN_UDP_PORT_DEFAULT;
+        if (builtinHost) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (atomic_load(&strong->_joining)) strong.statusLabel.text = @"Comparing files…";
+                if (atomic_load(&strong->_joining))
+                    strong.statusLabel.text = @"Built-in co-op level — waiting for host server…";
             });
-            rc = rt_lan_client_sync(host.UTF8String, port, modRootString.UTF8String, &fresh, &limits,
-                                    &opt, err, sizeof(err));
+        } else {
+            rt_lan_manifest fresh;
+            rt_lan_manifest_init(&fresh);
+            rc = rt_lan_client_fetch_info(host.UTF8String, port, &limits, expectGame.UTF8String, expectMod.UTF8String,
+                                          &fresh, &opt, err, sizeof(err));
+            if (fresh.udp_port > 0) udpPort = fresh.udp_port;
+            if (rc == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (atomic_load(&strong->_joining)) strong.statusLabel.text = @"Comparing files…";
+                });
+                rc = rt_lan_client_sync(host.UTF8String, port, modRootString.UTF8String, &fresh, &limits,
+                                        &opt, err, sizeof(err));
+            }
+            rt_lan_manifest_free(&fresh);
         }
-        rt_lan_manifest_free(&fresh);
         if (rc == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (atomic_load(&strong->_joining)) strong.statusLabel.text = @"Waiting for the Mac to start the map…";
@@ -736,11 +1100,13 @@ static int host_udp_ready(const char *host, int port) {
             v.cancelButton.hidden = YES;
             if (rc == 0) {
                 v.progressView.progress = 1;
-                v.statusLabel.text = @"Download complete — joining…";
+                v.statusLabel.text = builtinHost ? @"Joining…" : @"Download complete — joining…";
                 [v finishJoinToHost:host needDisconnect:needDisconnect];
             } else {
                 v.progressView.hidden = YES;
-                v.statusLabel.text = rc == -2 ? @"Download cancelled." : [NSString stringWithFormat:@"Download failed: %@", errorText];
+                NSString *failedPrefix = builtinHost ? @"Join failed" : @"Download failed";
+                v.statusLabel.text = rc == -2 ? (builtinHost ? @"Join cancelled." : @"Download cancelled.")
+                                              : [NSString stringWithFormat:@"%@: %@", failedPrefix, errorText];
                 [v updateDetail];
             }
         });
@@ -813,7 +1179,7 @@ void rt_ios_lan_ui_attach(SDL_Window *window) {
     overlay = [[P2LanOverlayView alloc] initWithFrame:host.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [host addSubview:overlay];
-    fprintf(stderr, "[lan] Join LAN Game overlay attached\n");
+    fprintf(stderr, "[lan] LAN Co-op overlay attached\n");
 }
 
 #pragma clang diagnostic pop

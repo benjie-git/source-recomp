@@ -56,26 +56,31 @@ in the first slot (`runtime/ios/touch_controls.m`).
 ## LAN co-op (Portal 2)
 
 Two copies of the game on the same network can play co-op without a Steam lobby.
-The Mac LAN Co-op panel's **Built-in co-op** checkbox lists Portal 2's built-in
-co-op campaign levels (no files need to be transferred because both devices
-already have the game data). Enable the developer console in the game's
-keyboard options to host from the console instead:
+Both the Mac and iOS **LAN Co-op** panels have **Host** and **Join** tabs.
+The Host tab's built-in map list comes from the installed VPK files, so both
+sides already have the game data and no files need to be transferred. The Mac
+can also host subscribed Workshop maps; iOS hosting is limited to built-in
+co-op levels (it has no Steam Workshop access) and needs no HTTP server.
 
-- **Host**: `sv_lan 1`, then `map mp_coop_lobby_3`.
-- **Partner**: `connect <host LAN address>`, for example `connect 192.168.1.21`.
-  Use the LAN address even when both copies run on the same Mac: `127.0.0.1`
-  does not reach the other copy.
+- Choose a built-in level and **Host selected**.
+- On the other device open **LAN Co-op**, switch to **Join**, pick the nearby
+  host and choose **Download & Join** (built-in levels connect without a
+  download).
+- Enable the developer console in the game's keyboard options to host or join
+  manually instead: **Host** `sv_lan 1` then `map mp_coop_lobby_3`; **Partner**
+  `connect <host LAN address>`, for example `connect 192.168.1.21`. Use the LAN
+  address even when both copies run on the same Mac: `127.0.0.1` does not reach
+  the other copy.
 
-On iPhone, add two lines to `Documents/launch.args` in the app's files:
-`+connect` and the host's address. iOS asks once for local network access:
-allow it.
+On iPhone/iPad, enable **LAN Co-op** in the app's Settings switch. iOS asks
+once for local network access: allow it.
 
 | Case | Status |
 |---|---|
 | Two copies on one Mac | Tested: the partner loads the map and stays connected |
-| Mac hosts, iPhone joins | Tested, same result |
+| Mac hosts, iPhone/iPad joins | Tested, same result |
 | Two Macs | Should work the same way; not tested |
-| iPhone hosts | Not tested |
+| iPhone/iPad hosts built-in co-op, Mac joins | Supported by the LAN Co-op panel; not tested |
 | Steam invites and lobbies | Not tested; some Steam calls used by matchmaking are not bridged yet |
 | Over the internet | Not tested; the host needs `sv_lan 0` and UDP port 27015 open |
 | With a Windows or Linux PC | Not tested |
