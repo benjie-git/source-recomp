@@ -154,6 +154,8 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic) size_t fileCount;
 @property (nonatomic) BOOL infoValid;
 @property (nonatomic) BOOL infoLoaded;
+@property (nonatomic) BOOL infoFetching;
+@property (nonatomic) int infoAttempts;
 @property (nonatomic) BOOL builtinHost;   // hosted from TXT record, no HTTP server
 @end
 @implementation P2MacJoinEntry
@@ -219,6 +221,8 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSNetServiceBrowser *browser;
 @property (nonatomic, strong) P2MacJoinEntry *selectedJoinEntry;
 @property (nonatomic) BOOL browsing;
+@property (nonatomic) NSTimeInterval browseStartedAt;
+@property (nonatomic) NSTimeInterval nextBrowseAttempt;
 @property (nonatomic) NSUInteger joinGeneration;
 // SDL pumps AppKit events with nextEventMatchingMask without running the main
 // run loop/dispatch queue, so background work posts UI blocks here and -tick
@@ -1060,6 +1064,19 @@ static void set_host_error(NSString *title, NSString *message) {
         } else {
             [self updateJoinDetail];
         }
+        // Recover from the local-network permission prompt (or any transient
+        // Bonjour failure): searches that failed/stalled are restarted, and
+        // failed manifest fetches retry themselves.
+        if (!atomic_load(&_joinActive)) {
+            NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+            if (!self.browsing && !self.browser && now >= self.nextBrowseAttempt) {
+                [self startBrowsing];
+            } else if (self.browsing && self.joinEntries.count == 0 &&
+                       self.joinServices.count == 0 && now - self.browseStartedAt > 3.0) {
+                [self stopBrowsing];
+                [self startBrowsing];
+            }
+        }
     }
     if (self.hosting && self.server && rt_lan_server_done(self.server)) {
         if (self.waitingForClient) {
@@ -1141,6 +1158,8 @@ static void set_host_error(NSString *title, NSString *message) {
     self.cancelJoinButton.hidden = YES;
     self.joinStatusLabel.stringValue = @"Looking for nearby hosts…";
     self.browsing = YES;
+    self.browseStartedAt = NSDate.date.timeIntervalSinceReferenceDate;
+    self.nextBrowseAttempt = 0;
     self.browser = [[NSNetServiceBrowser alloc] init];
     self.browser.delegate = self;
     [self.browser searchForServicesOfType:@"_p2coop._tcp." inDomain:@"local."];
@@ -1190,10 +1209,11 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser didNotSearch:(NSDictionary<NSString *, NSNumber *> *)errorDict {
     (void)browser;
-    fprintf(stderr, "[lan] Bonjour search failed: %s\n", errorDict.description.UTF8String);
-    self.browsing = NO;
+    fprintf(stderr, "[lan] Bonjour search failed: %s (will retry)\n", errorDict.description.UTF8String);
+    [self stopBrowsing];
+    self.nextBrowseAttempt = NSDate.date.timeIntervalSinceReferenceDate + 1.0;
     if (!atomic_load(&_joinActive))
-        self.joinStatusLabel.stringValue = @"Bonjour unavailable.";
+        self.joinStatusLabel.stringValue = @"Bonjour unavailable. Retrying…";
 }
 - (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary<NSString *, NSNumber *> *)errorDict {
     (void)sender; (void)errorDict;
@@ -1338,7 +1358,8 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 
 - (void)fetchJoinInfo:(P2MacJoinEntry *)entry {
-    if (entry.builtinHost) return;
+    if (entry.builtinHost || entry.infoFetching) return;
+    entry.infoFetching = YES;
     entry.infoLoaded = NO;
     entry.infoValid = NO;
     entry.error = nil;
@@ -1368,6 +1389,7 @@ static void set_host_error(NSString *title, NSString *message) {
         P2MacLanManager *strong = weakSelf;
         if (!strong) return;
         [strong enqueueMain:^{
+            entry.infoFetching = NO;
             if (![strong.joinEntries containsObject:entry]) return;
             entry.infoLoaded = YES;
             entry.infoValid = rc == 0;
@@ -1376,9 +1398,21 @@ static void set_host_error(NSString *title, NSString *message) {
             entry.totalBytes = total;
             entry.fileCount = files;
             if (rc < 0) entry.error = remoteError.length ? remoteError : @"Host did not answer";
-            else entry.error = nil;
+            else { entry.error = nil; entry.infoAttempts = 0; }
             [strong rebuildJoinEntries];
             if (strong.selectedJoinEntry == entry) [strong updateJoinDetail];
+            if (rc < 0 && entry.infoAttempts < 30) {
+                entry.infoAttempts += 1;
+                __weak P2MacLanManager *weakRetry = strong;
+                [strong scheduleAfter:1.0 block:^{
+                    P2MacLanManager *m = weakRetry;
+                    if (!m || !m.panel.isVisible || m.tabs.selectedTabViewItem != m.joinTab ||
+                        m.hosting || atomic_load(&m->_joinActive)) return;
+                    if (![m.joinEntries containsObject:entry] || entry.builtinHost ||
+                        entry.infoValid || entry.infoFetching) return;
+                    [m fetchJoinInfo:entry];
+                }];
+            }
         }];
     });
 }
@@ -1542,18 +1576,31 @@ static int join_cancel_cb(void *ctx) {
                 if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Waiting for the host to start the map…";
             }];
             int tries = 0;
-            while (!atomic_load(&strong->_joinCancel) && tries < 30) {
-                if (host_udp_ready(host.UTF8String, udpPort)) break;
+            BOOL ready = NO;
+            while (!atomic_load(&strong->_joinCancel) && tries < 120) {
+                if (host_udp_ready(host.UTF8String, udpPort)) { ready = YES; break; }
                 if (tries == 4) {
                     [strong enqueueMain:^{
                         if (atomic_load(&strong->_joinActive))
-                            strong.joinStatusLabel.stringValue = [NSString stringWithFormat:@"Waiting for the host's server (UDP %d)…", udpPort];
+                            strong.joinStatusLabel.stringValue = [NSString stringWithFormat:
+                                @"Waiting for the host's server (UDP %d)… Allow local network access if macOS asks.", udpPort];
+                    }];
+                }
+                if (tries == 20) {
+                    [strong enqueueMain:^{
+                        if (atomic_load(&strong->_joinActive))
+                            strong.joinStatusLabel.stringValue = [NSString stringWithFormat:
+                                @"Still waiting for the host (UDP %d). Check macOS local network permission or the host's firewall.", udpPort];
                     }];
                 }
                 usleep(500000);
                 ++tries;
             }
             if (atomic_load(&strong->_joinCancel)) rc = -2;
+            else if (!ready) {
+                rc = -3;
+                snprintf(err, sizeof(err), "host did not answer on UDP port %d (local network permission?)", udpPort);
+            }
         }
         NSString *errorText = rc < 0 && err[0] ? [NSString stringWithUTF8String:err] : @"Could not reach the host";
         P2MacLanManager *v = weakSelf;
