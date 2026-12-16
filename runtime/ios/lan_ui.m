@@ -105,6 +105,7 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, strong) UIScrollView *entriesScroll;
 @property (nonatomic, strong) UIStackView *joinActions;
 @property (nonatomic, strong) NSNetService *hostService;
+@property (nonatomic, copy) NSString *publishedHostName;
 @property (nonatomic, copy) NSString *hostLocalIP;
 @property (nonatomic) rt_lan_server *server;
 @property (nonatomic) rt_lan_manifest manifest;
@@ -429,6 +430,7 @@ static NSString *size_text(uint64_t bytes) {
     self.statusLabel.text = @"Looking for nearby hosts…";
     [self.modeControl setSelectedSegmentIndex:0];
     [self showHostPanel:YES];
+    [self updateJoinAvailability];
     [self hostRefreshTapped:nil];
 }
 
@@ -470,10 +472,35 @@ static NSString *size_text(uint64_t bytes) {
     if (self.panelOpen) {
         if (showHost) {
             [self stopBrowsing];
+        } else if (self.hosting) {
+            [self updateJoinAvailability];
         } else {
             [self rebuildEntries];
             [self startBrowsing];
         }
+    }
+}
+
+// While this device is hosting, the Join tab cannot be used: discovery is
+// stopped, controls are disabled and the list is cleared (hiding our own
+// Bonjour advertisement too) until hosting stops.
+- (void)updateJoinAvailability {
+    self.entriesScroll.userInteractionEnabled = !self.hosting;
+    self.entriesStack.userInteractionEnabled = !self.hosting;
+    self.entriesScroll.alpha = self.hosting ? 0.45 : 1.0;
+    if (self.hosting) {
+        [self stopBrowsing];
+        [self.entries removeAllObjects];
+        self.selectedEntry = nil;
+        self.joinButton.enabled = NO;
+        self.cancelButton.hidden = YES;
+        self.progressView.hidden = YES;
+        self.statusLabel.text = @"Stop hosting before joining another host.";
+        self.detailLabel.text = @"Hosting is active.";
+        [self rebuildEntries];
+        self.joinButton.enabled = NO;
+    } else {
+        [self updateDetail];
     }
 }
 
@@ -678,6 +705,7 @@ static NSString *size_text(uint64_t bytes) {
     const rt_ios_game *game = rt_ios_current_game();
     const rt_game_profile *profile = game->profile;
     NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad"];
+    self.publishedHostName = serviceName;
     NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:RT_LAN_UDP_PORT_DEFAULT];
     NSDictionary *txt = @{
         @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
@@ -697,6 +725,7 @@ static NSString *size_text(uint64_t bytes) {
     self.hostService = service;
     self.hosting = YES;
     self.httpPort = 0;
+    [self updateJoinAvailability];
     fprintf(stderr, "[lan] hosting built-in co-op map %s as %s (%s, UDP %d)\n",
             mapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
     self.hostStatusLabel.text = [NSString stringWithFormat:
@@ -771,6 +800,7 @@ static NSString *size_text(uint64_t bytes) {
     const rt_ios_game *game = rt_ios_current_game();
     const rt_game_profile *profile = game->profile;
     NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", hostName];
+    self.publishedHostName = serviceName;
     NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:self.httpPort];
     NSDictionary *txt = @{
         @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
@@ -788,6 +818,7 @@ static NSString *size_text(uint64_t bytes) {
     [service publish];
     self.hostService = service;
     self.hosting = YES;
+    [self updateJoinAvailability];
     self.waitingForClient = YES;
     self.pendingMapName = mapName;
     self.pendingMapDisplay = mapDisplay;
@@ -856,13 +887,17 @@ static NSString *size_text(uint64_t bytes) {
     self.waitingForClient = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
+    self.publishedHostName = nil;
     self.httpPort = 0;
     self.hostStatusLabel.text = @"Not hosting.";
     [self updateHostSummary];
+    [self updateJoinAvailability];
 }
 
 - (void)startBrowsing {
+    if (self.hosting) return;
     [self stopBrowsing];
+    self.statusLabel.text = @"Looking for nearby hosts…";
     [self.entries removeAllObjects];
     [self.services removeAllObjects];
     self.selectedEntry = nil;
@@ -890,6 +925,9 @@ static NSString *size_text(uint64_t bytes) {
 // NSNetServiceBrowserDelegate
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser didFindService:(NSNetService *)service moreComing:(BOOL)moreComing {
     (void)browser; (void)moreComing;
+    if ((self.hostService && [service.name isEqualToString:self.hostService.name]) ||
+        (self.publishedHostName && [service.name isEqualToString:self.publishedHostName]))
+        return; // our own hosted game
     service.delegate = self;
     self.services[service.name] = service;
     [service resolveWithTimeout:4.0];
@@ -1115,6 +1153,11 @@ static int address_score(uint32_t ip) {
 }
 
 - (void)updateDetail {
+    if (self.hosting) {
+        self.detailLabel.text = @"Hosting is active.";
+        self.joinButton.enabled = NO;
+        return;
+    }
     P2LanEntry *e = self.selectedEntry;
     if (!e) {
         self.detailLabel.text = @"Select a nearby game.";
@@ -1144,6 +1187,7 @@ static int address_score(uint32_t ip) {
 
 - (void)joinTapped:(id)sender {
     (void)sender;
+    if (self.hosting) return;
     P2LanEntry *e = self.selectedEntry;
     if (!e || !e.infoValid) return;
     if (!rt_ios_game_ui_visible()) {

@@ -188,6 +188,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSButton *refreshButton;
 @property (nonatomic, strong) NSButton *importButton;
 @property (nonatomic, strong) NSNetService *service;
+@property (nonatomic, copy) NSString *publishedHostName;
 @property (nonatomic, strong) NSString *localIP;
 @property (nonatomic) BOOL panelFromF8;
 @property (nonatomic) BOOL hosting;
@@ -930,9 +931,11 @@ static void set_host_error(NSString *title, NSString *message) {
     self.manifest = manifest;
     self.manifestValid = YES;
     self.hosting = YES;
+    [self updateJoinAvailability];
 
     // Bonjour advertisement.
     NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", host_name()];
+    self.publishedHostName = serviceName;
     NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:self.httpPort];
     NSDictionary *txt = @{
         @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
@@ -1012,8 +1015,10 @@ static void set_host_error(NSString *title, NSString *message) {
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
     self.pendingMapIsBuiltin = NO;
+    self.publishedHostName = nil;
     self.httpPort = 0;
     self.statusLabel.stringValue = @"Not hosting.";
+    [self updateJoinAvailability];
     [self updateSummary];
 }
 
@@ -1076,12 +1081,47 @@ static void set_host_error(NSString *title, NSString *message) {
 - (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)tabViewItem {
     (void)tabView;
     if (!self.joinTable) return;
-    if (tabViewItem == self.joinTab) [self startBrowsing];
-    else [self stopBrowsing];
+    if (tabViewItem == self.joinTab) {
+        if (self.hosting) [self updateJoinAvailability];
+        else [self startBrowsing];
+    } else {
+        [self stopBrowsing];
+    }
+}
+
+// Disable joining while this device is hosting: stop discovery, clear the
+// list (including any stale self-advertisement) and show a clear message in
+// the Join tab until hosting stops.
+- (void)updateJoinAvailability {
+    if (!self.joinTable) return;
+    if (self.hosting) {
+        [self stopBrowsing];
+        [self.joinEntries removeAllObjects];
+        [self.joinServices removeAllObjects];
+        self.selectedJoinEntry = nil;
+        self.joinTable.enabled = NO;
+        self.joinBrowseButton.enabled = NO;
+        self.joinButton.enabled = NO;
+        self.cancelJoinButton.hidden = YES;
+        self.joinProgress.hidden = YES;
+        self.joinStatusLabel.stringValue = @"Stop hosting before joining another host.";
+        self.joinDetailLabel.stringValue = @"Hosting is active.";
+        [self.joinTable reloadData];
+        [self.joinTable deselectAll:nil];
+        self.joinButton.enabled = NO;
+    } else {
+        self.joinTable.enabled = YES;
+        self.joinBrowseButton.enabled = YES;
+        [self updateJoinDetail];
+        if (self.panel.isVisible && self.tabs.selectedTabViewItem == self.joinTab &&
+            !self.browsing && !atomic_load(&_joinActive))
+            [self startBrowsing];
+    }
 }
 
 // Join tab: Bonjour discovery
 - (void)startBrowsing {
+    if (self.hosting) return;
     if (atomic_load(&_joinActive) || self.browsing) return;
     [self.joinEntries removeAllObjects];
     [self.joinServices removeAllObjects];
@@ -1112,7 +1152,7 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 - (void)joinRefreshClicked:(id)sender {
     (void)sender;
-    if (atomic_load(&_joinActive)) return;
+    if (self.hosting || atomic_load(&_joinActive)) return;
     [self stopBrowsing];
     [self startBrowsing];
 }
@@ -1120,7 +1160,8 @@ static void set_host_error(NSString *title, NSString *message) {
 // NSNetServiceBrowserDelegate
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser didFindService:(NSNetService *)service moreComing:(BOOL)moreComing {
     (void)browser; (void)moreComing;
-    if (self.service && [service.name isEqualToString:self.service.name]) return; // our own host
+    if ((self.service && [service.name isEqualToString:self.service.name]) ||
+        (self.publishedHostName && [service.name isEqualToString:self.publishedHostName])) return; // our own host
     service.delegate = self;
     self.joinServices[service.name] = service;
     [service resolveWithTimeout:4.0];
@@ -1291,6 +1332,11 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 
 - (void)updateJoinDetail {
+    if (self.hosting) {
+        self.joinButton.enabled = NO;
+        self.joinDetailLabel.stringValue = @"Hosting is active.";
+        return;
+    }
     if (atomic_load(&_joinActive)) {
         self.joinButton.enabled = NO;
         return;
@@ -1326,6 +1372,7 @@ static void set_host_error(NSString *title, NSString *message) {
 
 - (void)joinClicked:(id)sender {
     (void)sender;
+    if (self.hosting) return;
     P2MacJoinEntry *e = self.selectedJoinEntry;
     if (!e || !e.infoValid || atomic_load(&_joinActive)) return;
     if (!rt_mac_game_ui_visible() || self.hosting) {
