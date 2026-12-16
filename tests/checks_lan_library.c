@@ -152,7 +152,7 @@ RT_CHECK(lan_library_scan_and_manifest) {
     write_bsp(p, "{\n\"classname\" \"worldspawn\"\n\"message\" \"My Co-op Map\"\n}\n{\n\"classname\" \"info_coop_spawn\"\n}\n");
 
     rt_lan_library lib;
-    rt_lan_scan_options opt = {mod_root, workshop, 0};
+    rt_lan_scan_options opt = { .mod_root = mod_root, .workshop_root = workshop, .show_all = 0 };
     char err[256] = "";
     assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
     assert(lib.count == 7);
@@ -358,6 +358,22 @@ RT_CHECK(lan_library_builtin_coop) {
     free(json);
     rt_lan_manifest_free(&parsed);
     rt_lan_manifest_free(&m);
+
+    // The built-in tab hides local/Workshop maps even when they are installed.
+    char local_bsp[1300];
+    snprintf(local_bsp, sizeof(local_bsp), "%s/maps/mp_coop_local_only.bsp", mod_root);
+    write_bsp(local_bsp, "{\n\"classname\" \"worldcoop\"\n}\n{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    rt_lan_scan_options builtin_only = {
+        .mod_root = mod_root, .workshop_root = NULL, .show_all = 0,
+        .include_builtin = 1, .builtin_only = 1,
+    };
+    rt_lan_library builtins;
+    assert(rt_lan_library_scan(&builtins, &builtin_only, err, sizeof(err)) == 0);
+    assert(builtins.count == 3);
+    assert(!find_map(&builtins, "maps/mp_coop_local_only.bsp"));
+    assert(find_map(&builtins, "maps/mp_coop_alpha.bsp"));
+    rt_lan_library_free(&builtins);
+
     rt_lan_library_free(&lib);
     rm_rf(root);
 }

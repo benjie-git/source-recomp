@@ -540,31 +540,33 @@ int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
     }
     int failed = 0;
     char maps_dir[PATH_MAX], workshop_cache[PATH_MAX];
-    snprintf(maps_dir, sizeof(maps_dir), "%s/maps", lib->mod_root);
-    scan_flat_maps(lib, maps_dir, "maps", "local", RT_LAN_MAP_LOCAL, options->show_all, err, errsize, &failed);
-    if (!failed) {
-        snprintf(workshop_cache, sizeof(workshop_cache), "%s/maps/workshop", lib->mod_root);
-        scan_nested_maps(lib, workshop_cache, "maps", options->show_all, err, errsize, &failed);
-    }
-    if (!failed && lib->workshop_root[0])
-        scan_steam_workshop(lib, lib->workshop_root, options->show_all, err, errsize, &failed);
-    if (!failed) {
-        // Older Portal 2 Workshop installs keep downloaded maps next to the
-        // game in <game or linux root>/<mod>/maps/workshop/<id>/<map>.bsp.
-        const char *mod_name = strrchr(lib->mod_root, '/');
-        mod_name = mod_name ? mod_name + 1 : lib->mod_root;
-        const char *roots[] = {rt_game_root(), rt_linux_root()};
-        for (size_t i = 0; i < 2 && !failed; ++i) {
-            const char *root = roots[i];
-            if (!root || !*root) continue;
-            if (i == 1 && roots[0] && !strcmp(roots[0], root)) continue;
-            char dir[PATH_MAX];
-            if (snprintf(dir, sizeof(dir), "%s/%s/maps/workshop", root, mod_name) >= (int)sizeof(dir)) continue;
-            if (path_exists_dir(dir))
-                scan_steam_workshop(lib, dir, options->show_all, err, errsize, &failed);
+    if (!options->builtin_only) {
+        snprintf(maps_dir, sizeof(maps_dir), "%s/maps", lib->mod_root);
+        scan_flat_maps(lib, maps_dir, "maps", "local", RT_LAN_MAP_LOCAL, options->show_all, err, errsize, &failed);
+        if (!failed) {
+            snprintf(workshop_cache, sizeof(workshop_cache), "%s/maps/workshop", lib->mod_root);
+            scan_nested_maps(lib, workshop_cache, "maps", options->show_all, err, errsize, &failed);
+        }
+        if (!failed && lib->workshop_root[0])
+            scan_steam_workshop(lib, lib->workshop_root, options->show_all, err, errsize, &failed);
+        if (!failed) {
+            // Older Portal 2 Workshop installs keep downloaded maps next to the
+            // game in <game or linux root>/<mod>/maps/workshop/<id>/<map>.bsp.
+            const char *mod_name = strrchr(lib->mod_root, '/');
+            mod_name = mod_name ? mod_name + 1 : lib->mod_root;
+            const char *roots[] = {rt_game_root(), rt_linux_root()};
+            for (size_t i = 0; i < 2 && !failed; ++i) {
+                const char *root = roots[i];
+                if (!root || !*root) continue;
+                if (i == 1 && roots[0] && !strcmp(roots[0], root)) continue;
+                char dir[PATH_MAX];
+                if (snprintf(dir, sizeof(dir), "%s/%s/maps/workshop", root, mod_name) >= (int)sizeof(dir)) continue;
+                if (path_exists_dir(dir))
+                    scan_steam_workshop(lib, dir, options->show_all, err, errsize, &failed);
+            }
         }
     }
-    if (!failed && options->include_builtin)
+    if (!failed && (options->include_builtin || options->builtin_only))
         scan_builtin_maps(lib, err, errsize, &failed);
     if (!failed)
         resolve_workshop_ids(lib);

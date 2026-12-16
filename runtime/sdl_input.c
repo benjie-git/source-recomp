@@ -16,6 +16,7 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #include "ios/sdl_ios.h"   // coordonnées en pixels pour le jeu
+#include "ios/lan_ui.h"    // clavier du panneau LAN (filtré plus bas)
 #endif
 #include <stddef.h>
 #include <stdio.h>
@@ -406,6 +407,36 @@ static int synthetic_click_event(const SDL_Event *e) {
 // focus click still holds.
 uint32_t rt_sdl_game_mouse_buttons(uint32_t buttons) { return buttons & ~rt_sdl_synthetic_buttons(); }
 
+#if TARGET_OS_IPHONE
+// The LAN co-op join panel owns the keyboard while open: consume keyboard
+// events so they don't reach Source, and map Enter/Escape to the panel.
+static int lan_panel_keyboard_event(SDL_Event *e) {
+    if (!rt_ios_lan_panel_open()) return 0;
+    switch (e->type) {
+    case SDL_KEYDOWN:
+        if (!e->key.repeat) {
+            SDL_Keycode sym = e->key.keysym.sym;
+            SDL_Scancode sc = e->key.keysym.scancode;
+            if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER ||
+                sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER)
+                rt_ios_lan_ui_key_enter();
+            else if (sym == SDLK_ESCAPE || sc == SDL_SCANCODE_ESCAPE)
+                rt_ios_lan_ui_key_escape();
+        }
+        return 1;
+    case SDL_KEYUP:
+    case SDL_TEXTINPUT:
+    case SDL_TEXTEDITING:
+    case SDL_KEYMAPCHANGED:
+        return 1;
+    default:
+        return 0;
+    }
+}
+#else
+static int lan_panel_keyboard_event(SDL_Event *e) { (void)e; return 0; }
+#endif
+
 static void poll_into(CPU *c, uint32_t guest, int *got) {
     SDL_Event event;
 #if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
@@ -449,8 +480,8 @@ static void poll_into(CPU *c, uint32_t guest, int *got) {
     uint32_t now = SDL_GetTicks();
     if (!(*got = nudge_event(&event)) && !(*got = rt_touch_shaper_pop(&touch_shaper, now, &event)))
         while ((*got = SDL_PollEvent(&event)) &&
-               (!rt_sdl_event_is_sdl2(event.type) || rt_sdl_fake_focus_hides(fake_focus, &event) ||
-                synthetic_click_event(&event) ||
+               (!rt_sdl_event_is_sdl2(event.type) || lan_panel_keyboard_event(&event) ||
+                rt_sdl_fake_focus_hides(fake_focus, &event) || synthetic_click_event(&event) ||
                 rt_touch_shaper_hold(&touch_shaper, &event, now))) {}
     log_controller_state();
     // F3 : compteur d'images hôte (fps_overlay.c). La touche reste transmise au
