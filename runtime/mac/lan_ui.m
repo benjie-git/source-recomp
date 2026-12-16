@@ -1198,12 +1198,13 @@ static void set_host_error(NSString *title, NSString *message) {
 - (void)netService:(NSNetService *)sender didNotResolve:(NSDictionary<NSString *, NSNumber *> *)errorDict {
     (void)sender; (void)errorDict;
 }
-- (void)netServiceDidResolveAddress:(NSNetService *)sender {
+// Choose the best IPv4 address for a resolved service. Prefer the explicit
+// TXT "ip" record (the host knows which interface it is serving on), but use
+// resolved sockaddr addresses as a fallback; private LAN beats link-local.
+- (NSString *)bestAddressForService:(NSNetService *)sender {
     NSString *address = nil;
     int bestScore = -1;
     NSDictionary<NSString *, NSData *> *txt = [NSNetService dictionaryFromTXTRecordData:sender.TXTRecordData];
-    // Prefer the host's explicit TXT address: mDNS hostname resolution can
-    // return a 169.254 link-local address first, which sv_lan rejects.
     NSString *advertised = txt_value(txt, @"ip");
     if (advertised.length) {
         struct in_addr in;
@@ -1229,7 +1230,13 @@ static void set_host_error(NSString *title, NSString *message) {
             bestScore = score;
         }
     }
+    return address;
+}
+
+- (void)netServiceDidResolveAddress:(NSNetService *)sender {
+    NSString *address = [self bestAddressForService:sender];
     if (!address.length) return;
+    NSDictionary<NSString *, NSData *> *txt = [NSNetService dictionaryFromTXTRecordData:sender.TXTRecordData];
     NSString *game = txt_value(txt, @"game");
     NSString *mod = txt_value(txt, @"mod");
     NSString *state = txt_value(txt, @"state");
@@ -1311,6 +1318,10 @@ static void set_host_error(NSString *title, NSString *message) {
     if (map.length) entry.mapName = map;
     if (state.length) entry.state = state;
     if (udp.length) entry.udpPort = udp.intValue;
+    NSString *address = [self bestAddressForService:sender];
+    BOOL addressChanged = address.length && ![entry.address isEqualToString:address];
+    if (address.length) entry.address = address;
+    if (sender.port > 0) entry.port = (int)sender.port;
     BOOL wasBuiltin = entry.builtinHost;
     entry.builtinHost = isBuiltin;
     if (isBuiltin) {
@@ -1321,7 +1332,7 @@ static void set_host_error(NSString *title, NSString *message) {
         entry.error = nil;
         [self rebuildJoinEntries];
         if (self.selectedJoinEntry == entry) [self updateJoinDetail];
-    } else if (wasBuiltin) {
+    } else if (wasBuiltin || (addressChanged && (!entry.infoValid || entry.error.length))) {
         [self fetchJoinInfo:entry];
     }
 }
