@@ -764,8 +764,16 @@ void rt_ios_lan_ui_bring_to_front(void) {
         [overlay.superview bringSubviewToFront:overlay];
 }
 
+static int ios_lan_ui_supported(void) {
+    const rt_ios_game *game = rt_ios_current_game();
+    // Only Portal 2 has LAN co-op; hide the button/overlay in Portal 1 and
+    // Half-Life builds.
+    return game && game->profile && game->profile->name && !strcmp(game->profile->name, "portal2");
+}
+
 void rt_ios_lan_ui_attach(SDL_Window *window) {
     if (overlay || !window) return;
+    if (!ios_lan_ui_supported()) return;
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT) {

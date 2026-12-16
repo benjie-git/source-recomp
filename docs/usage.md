@@ -56,7 +56,10 @@ in the first slot (`runtime/ios/touch_controls.m`).
 ## LAN co-op (Portal 2)
 
 Two copies of the game on the same network can play co-op without a Steam lobby.
-Enable the developer console in the game's keyboard options, then:
+The Mac LAN Co-op panel's **Built-in co-op** checkbox lists Portal 2's built-in
+co-op campaign levels (no files need to be transferred because both devices
+already have the game data). Enable the developer console in the game's
+keyboard options to host from the console instead:
 
 - **Host**: `sv_lan 1`, then `map mp_coop_lobby_3`.
 - **Partner**: `connect <host LAN address>`, for example `connect 192.168.1.21`.

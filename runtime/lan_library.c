@@ -198,7 +198,8 @@ static int add_map(rt_lan_library *lib, const rt_lan_map *map, char *err, size_t
             // over when the local copy has none, so the UI can still fetch the
             // Steam Workshop display title.
             rt_lan_map *keep = &lib->maps[i];
-            if (keep->source == RT_LAN_MAP_LOCAL && map->source != RT_LAN_MAP_LOCAL &&
+            if (keep->source == RT_LAN_MAP_LOCAL &&
+                (map->source == RT_LAN_MAP_WORKSHOP_CACHE || map->source == RT_LAN_MAP_STEAM_WORKSHOP) &&
                 map->pack[0] && strcmp(map->pack, "local") != 0 &&
                 (!keep->pack[0] || !strcmp(keep->pack, "local") || !strcmp(keep->pack, keep->name))) {
                 snprintf(keep->pack, sizeof(keep->pack), "%s", map->pack);
@@ -321,11 +322,201 @@ static void scan_steam_workshop(rt_lan_library *lib, const char *workshop_root, 
 
 static int compare_maps(const void *a, const void *b) {
     const rt_lan_map *ma = a, *mb = b;
+    if (ma->source == RT_LAN_MAP_BUILTIN && mb->source == RT_LAN_MAP_BUILTIN)
+        return ma->order < mb->order ? -1 : ma->order > mb->order ? 1 : 0;
     int c = strcasecmp(ma->pack, mb->pack);
     if (c) return c;
     c = strcasecmp(ma->name, mb->name);
     if (c) return c;
     return strcasecmp(ma->rel_path, mb->rel_path);
+}
+
+// Portal 2 ships its co-op campaign inside the game VPKs. Enumerate
+// maps/mp_coop_*.bsp directly from the mounted mod/DLC VPK directory trees (and
+// any loose maps) so the list follows whatever game data is installed instead
+// of hard-coding map names. No files are transferred for these maps: both
+// devices already have the game VPKs.
+typedef struct {
+    char **names;
+    size_t count, cap;
+} builtin_name_list;
+
+static void builtin_list_add(builtin_name_list *list, const char *name) {
+    if (!name || strncasecmp(name, "mp_coop_", 8) != 0) return;
+    for (size_t i = 0; i < list->count; ++i)
+        if (!strcmp(list->names[i], name)) return;
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 64;
+        char **grown = realloc(list->names, cap * sizeof(*grown));
+        if (!grown) return;
+        list->names = grown;
+        list->cap = cap;
+    }
+    list->names[list->count] = strdup(name);
+    if (list->names[list->count]) ++list->count;
+}
+
+static int builtin_compare_names(const void *a, const void *b) {
+    return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void scan_builtin_vpk(builtin_name_list *list, const char *vpk_path) {
+    FILE *f = fopen(vpk_path, "rb");
+    if (!f) return;
+    unsigned char header[28];
+    if (fread(header, 1, 12, f) != 12 || read_le32(header) != 0x55aa1234u) { fclose(f); return; }
+    uint32_t version = read_le32(header + 4);
+    uint32_t tree_size = read_le32(header + 8);
+    if (version == 2) {
+        if (fread(header + 12, 1, 16, f) != 16) { fclose(f); return; }
+    } else if (version != 1) {
+        fclose(f);
+        return;
+    }
+    if (tree_size == 0 || tree_size > 64u * 1024u * 1024u) { fclose(f); return; }
+    unsigned char *tree = malloc(tree_size);
+    if (!tree) { fclose(f); return; }
+    if (fread(tree, 1, tree_size, f) != tree_size) { free(tree); fclose(f); return; }
+    fclose(f);
+    const unsigned char *p = tree, *end = tree + tree_size;
+    int done = 0;
+    while (p < end && !done) {
+        const char *ext = (const char *)p;
+        size_t ext_len = strnlen(ext, (size_t)(end - p));
+        if (p + ext_len >= end) break;
+        p += ext_len + 1;
+        if (!*ext) break;
+        while (p < end && !done) {
+            const char *dir = (const char *)p;
+            size_t dir_len = strnlen(dir, (size_t)(end - p));
+            if (p + dir_len >= end) { done = 1; break; }
+            p += dir_len + 1;
+            if (!*dir) break;
+            while (p < end) {
+                const char *file = (const char *)p;
+                size_t file_len = strnlen(file, (size_t)(end - p));
+                if (p + file_len >= end) { done = 1; break; }
+                p += file_len + 1;
+                if (!*file) break;
+                if (p + 18 > end) { done = 1; break; }
+                uint16_t preload = (uint16_t)(p[4] | (p[5] << 8));
+                p += 18;
+                if (preload > (size_t)(end - p)) { done = 1; break; }
+                p += preload;
+                if (!strcasecmp(ext, "bsp") &&
+                    (!strcasecmp(dir, "maps") || !strcasecmp(dir, "maps/")) &&
+                    !strncasecmp(file, "mp_coop_", 8))
+                    builtin_list_add(list, file);
+            }
+        }
+    }
+    free(tree);
+}
+
+static void scan_builtin_dir(builtin_name_list *list, const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        const char *name = ent->d_name;
+        if (name[0] == '.') continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) continue;
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            // Look for loose maps/mp_coop_*.bsp next to the VPKs.
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        size_t n = strlen(name);
+        if (n > 8 && !strcasecmp(name + n - 8, "_dir.vpk"))
+            scan_builtin_vpk(list, path);
+    }
+    closedir(d);
+    // Loose map files (some custom game installs extract them).
+    char maps[PATH_MAX];
+    if (snprintf(maps, sizeof(maps), "%s/maps", dir) < (int)sizeof(maps)) {
+        DIR *md = opendir(maps);
+        if (md) {
+            while ((ent = readdir(md))) {
+                const char *name = ent->d_name;
+                size_t n = strlen(name);
+                if (n > 4 && !strcasecmp(name + n - 4, ".bsp") && !strncasecmp(name, "mp_coop_", 8)) {
+                    char base[256];
+                    size_t stem = n - 4;
+                    if (stem >= sizeof(base)) continue;
+                    memcpy(base, name, stem);
+                    base[stem] = 0;
+                    builtin_list_add(list, base);
+                }
+            }
+            closedir(md);
+        }
+    }
+}
+
+static void builtin_title_from_name(const char *map_name, char *out, size_t out_size) {
+    const char *s = map_name;
+    if (!strncasecmp(s, "mp_coop_", 8)) s += 8;
+    size_t used = 0;
+    int start_word = 1;
+    for (; *s && used + 1 < out_size; ++s) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '_' || c == '-' || c == ' ') {
+            if (used && out[used - 1] != ' ') out[used++] = ' ';
+            start_word = 1;
+            continue;
+        }
+        if (start_word && c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        out[used++] = (char)c;
+        start_word = 0;
+    }
+    while (used && out[used - 1] == ' ') --used;
+    out[used] = 0;
+    if (!used) snprintf(out, out_size, "%s", map_name);
+}
+
+static void scan_builtin_maps(rt_lan_library *lib, char *err, size_t errsize, int *failed) {
+    builtin_name_list list = {0};
+    const char *game_root = rt_game_root();
+    const char *mod_name = strrchr(lib->mod_root, '/');
+    mod_name = mod_name ? mod_name + 1 : lib->mod_root;
+    if (game_root && *game_root && mod_name && *mod_name) {
+        DIR *root_dir = opendir(game_root);
+        if (root_dir) {
+            size_t mod_len = strlen(mod_name);
+            struct dirent *ent;
+            while ((ent = readdir(root_dir))) {
+                const char *name = ent->d_name;
+                int is_mod = strncmp(name, mod_name, mod_len) == 0 &&
+                             (name[mod_len] == 0 || name[mod_len] == '_');
+                if (!is_mod && strcasecmp(name, "update") != 0) continue;
+                char dir[PATH_MAX];
+                if (snprintf(dir, sizeof(dir), "%s/%s", game_root, name) < (int)sizeof(dir))
+                    scan_builtin_dir(&list, dir);
+            }
+            closedir(root_dir);
+        }
+        // Some layouts place the VPKs directly under the game root.
+        scan_builtin_dir(&list, game_root);
+    }
+    if (list.count > 1) qsort(list.names, list.count, sizeof(*list.names), builtin_compare_names);
+    for (size_t i = 0; i < list.count && !*failed; ++i) {
+        rt_lan_map m;
+        memset(&m, 0, sizeof(m));
+        snprintf(m.name, sizeof(m.name), "%s", list.names[i]);
+        builtin_title_from_name(list.names[i], m.title, sizeof(m.title));
+        snprintf(m.rel_path, sizeof(m.rel_path), "maps/%s.bsp", list.names[i]);
+        snprintf(m.pack, sizeof(m.pack), "Built-in co-op");
+        m.source = RT_LAN_MAP_BUILTIN;
+        m.size = 0;
+        m.co_op = 1;
+        m.order = (int)i;
+        if (add_map(lib, &m, err, errsize) < 0) *failed = 1;
+    }
+    for (size_t i = 0; i < list.count; ++i) free(list.names[i]);
+    free(list.names);
 }
 
 int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
@@ -373,6 +564,8 @@ int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
                 scan_steam_workshop(lib, dir, options->show_all, err, errsize, &failed);
         }
     }
+    if (!failed && options->include_builtin)
+        scan_builtin_maps(lib, err, errsize, &failed);
     if (!failed)
         resolve_workshop_ids(lib);
     if (!failed && lib->count > 1)
@@ -791,6 +984,7 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
     int local_assets_done = 0;
     for (size_t i = 0; i < selected_count; ++i) {
         const rt_lan_map *m = &selected[i];
+        if (m->source == RT_LAN_MAP_BUILTIN) continue;
         if (rt_lan_validate_relpath(m->rel_path, err, errsize) < 0) {
             rt_lan_manifest_free(out); return -1;
         }

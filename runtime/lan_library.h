@@ -8,6 +8,7 @@ typedef enum {
     RT_LAN_MAP_LOCAL = 0,          // <mod_root>/maps/<name>.bsp
     RT_LAN_MAP_WORKSHOP_CACHE = 1, // <mod_root>/maps/workshop/<id>/<name>.bsp
     RT_LAN_MAP_STEAM_WORKSHOP = 2, // Steam workshop/content/620/<id>/maps/<name>.bsp
+    RT_LAN_MAP_BUILTIN = 3,        // portal2/maps/mp_coop_*.bsp inside the game VPKs
 } rt_lan_map_source;
 
 typedef struct {
@@ -20,6 +21,7 @@ typedef struct {
     char pack[128];                  // pack group/folder id (import name, workshop folder, or "local")
     char workshop_id[32];            // Steam Workshop publishedfileid, resolved from workshop folder/manifest
     int co_op;                       // mp_coop_ filename or info_coop_spawn entity
+    int order;                       // built-in campaign order (0 for file maps)
 } rt_lan_map;
 
 typedef struct {
@@ -33,6 +35,7 @@ typedef struct {
     const char *mod_root;      // <user_root>/<mod>, e.g. .../userdata/portal2
     const char *workshop_root; // optional steamapps/workshop/content/620
     int show_all;              // include maps outside the mp_coop_ filter
+    int include_builtin;       // include the built-in Portal 2 co-op campaign
 } rt_lan_scan_options;
 
 int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,

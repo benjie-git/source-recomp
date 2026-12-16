@@ -184,6 +184,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSButton *hostButton;
 @property (nonatomic, strong) NSButton *stopButton;
 @property (nonatomic, strong) NSButton *showAllCheck;
+@property (nonatomic, strong) NSButton *showBuiltinCheck;
 @property (nonatomic, strong) NSButton *refreshButton;
 @property (nonatomic, strong) NSButton *importButton;
 @property (nonatomic, strong) NSNetService *service;
@@ -192,6 +193,8 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic) BOOL hosting;
 @property (nonatomic) BOOL waitingForClient;
 @property (nonatomic, copy) NSString *pendingMapName;
+@property (nonatomic, copy) NSString *pendingMapDisplay;
+@property (nonatomic) BOOL pendingMapIsBuiltin;
 @property (nonatomic) int httpPort;
 @property (nonatomic) rt_lan_server *server;
 @property (nonatomic) rt_lan_manifest manifest;
@@ -386,9 +389,11 @@ static int host_udp_ready(const char *host, int port) {
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [top addArrangedSubview:spacer];
     self.showAllCheck = [NSButton checkboxWithTitle:@"Show all maps" target:self action:@selector(showAllChanged:)];
+    self.showBuiltinCheck = [NSButton checkboxWithTitle:@"Built-in co-op" target:self action:@selector(showBuiltinChanged:)];
     self.refreshButton = [self makeButton:@"Refresh" action:@selector(refreshClicked:)];
     self.importButton = [self makeButton:@"Import map…" action:@selector(importClicked:)];
     [top addArrangedSubview:self.showAllCheck];
+    [top addArrangedSubview:self.showBuiltinCheck];
     [top addArrangedSubview:self.refreshButton];
     [top addArrangedSubview:self.importButton];
     [root addArrangedSubview:top];
@@ -654,7 +659,9 @@ static BOOL is_workshop_pack_id(NSString *s) {
     self.modRoot = [self computeModRoot];
     char workshop[1024] = "";
     rt_lan_default_workshop_root(workshop, sizeof(workshop));
-    rt_lan_scan_options opt = { self.modRoot.UTF8String, workshop[0] ? workshop : NULL, self.showAllCheck.state == NSControlStateValueOn };
+    BOOL builtinOnly = self.showBuiltinCheck.state == NSControlStateValueOn;
+    rt_lan_scan_options opt = { self.modRoot.UTF8String, builtinOnly ? NULL : (workshop[0] ? workshop : NULL),
+                                self.showAllCheck.state == NSControlStateValueOn, builtinOnly ? 1 : 0 };
     rt_lan_library next;
     char err[256] = "";
     unsigned saved = rt_guest_suspend();
@@ -747,6 +754,10 @@ static void set_host_error(NSString *title, NSString *message) {
     (void)sender;
     [self refreshLibrary];
 }
+- (void)showBuiltinChanged:(id)sender {
+    (void)sender;
+    [self refreshLibrary];
+}
 - (void)refreshClicked:(id)sender {
     (void)sender;
     [self refreshLibrary];
@@ -830,11 +841,13 @@ static void set_host_error(NSString *title, NSString *message) {
     snprintf(manifest.mod, sizeof(manifest.mod), "%s", rt_game_profile_current()->mod);
     char mapName[128] = "";
     snprintf(mapName, sizeof(mapName), "%s", selected[0].name);
+    BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
+    const char *manifestMap = builtin && selected[0].title[0] ? selected[0].title : mapName;
     // Hash/stage files off the guest lock: the game thread may be running while
     // the overlay is open, and hashing or copying large BSPs can take seconds.
     unsigned manifest_saved = rt_guest_suspend();
     int rc = rt_lan_library_build_manifest(&_library, selected, count, host_name().UTF8String,
-                                           "hosting", mapName, RT_LAN_UDP_PORT_DEFAULT,
+                                           "hosting", manifestMap, RT_LAN_UDP_PORT_DEFAULT,
                                            &limits, &manifest, err, sizeof(err));
     if (rc < 0) {
         rt_guest_resume(manifest_saved);
@@ -856,6 +869,7 @@ static void set_host_error(NSString *title, NSString *message) {
     // Preserve the original pack/Workshop id on staged map copies so a later
     // refresh still shows the map's Steam Workshop title instead of a number.
     for (size_t i = 0; i < count; ++i) {
+        if (selected[i].source == RT_LAN_MAP_BUILTIN) continue;
         if (selected[i].pack[0] && strcmp(selected[i].pack, "local") != 0) {
             char sidecar_err[256] = "";
             const char *sidecar_pack = selected[i].workshop_id[0] ? selected[i].workshop_id : selected[i].pack;
@@ -926,10 +940,18 @@ static void set_host_error(NSString *title, NSString *message) {
     // the HTTP server and the host's map load cannot race each other.
     self.waitingForClient = YES;
     self.pendingMapName = [NSString stringWithUTF8String:mapName];
-    self.statusLabel.stringValue = [NSString stringWithFormat:
-        @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device; the level then starts and the HTTP server closes.",
-        self.pendingMapName, self.localIP, self.httpPort,
-        self.manifest.file_count, format_size(self.manifest.total_bytes)];
+    self.pendingMapDisplay = [NSString stringWithUTF8String:manifestMap];
+    self.pendingMapIsBuiltin = builtin;
+    if (builtin) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:
+            @"Waiting for a client to join %@ on %@:%d.\nBuilt-in co-op level: both devices already have the game data, so no files are sent. Tap Download & Join on the other device; the level then starts.",
+            self.pendingMapDisplay, self.localIP, self.httpPort];
+    } else {
+        self.statusLabel.stringValue = [NSString stringWithFormat:
+            @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device; the level then starts and the HTTP server closes.",
+            self.pendingMapDisplay, self.localIP, self.httpPort,
+            self.manifest.file_count, format_size(self.manifest.total_bytes)];
+    }
     [self updateSummary];
 }
 
@@ -972,6 +994,8 @@ static void set_host_error(NSString *title, NSString *message) {
     self.hosting = NO;
     self.waitingForClient = NO;
     self.pendingMapName = nil;
+    self.pendingMapDisplay = nil;
+    self.pendingMapIsBuiltin = NO;
     self.httpPort = 0;
     self.statusLabel.stringValue = @"Not hosting.";
     [self updateSummary];
@@ -989,10 +1013,10 @@ static void set_host_error(NSString *title, NSString *message) {
         rt_guest_resume(saved);
         self.server = NULL;
     }
-    if (self.hosting && self.pendingMapName.length) {
+    if (self.hosting && self.pendingMapDisplay.length) {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Client has the map — HTTP server closed. Starting %@ (LAN UDP %d).\nStop hosting to end the session.",
-            self.pendingMapName, RT_LAN_UDP_PORT_DEFAULT];
+            @"Client is ready — HTTP server closed. Starting %@ (LAN UDP %d).\nStop hosting to end the session.",
+            self.pendingMapDisplay, RT_LAN_UDP_PORT_DEFAULT];
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
             @"Map delivered — HTTP server closed. Game still hosted on LAN UDP %d.\nStop hosting to end the session.", RT_LAN_UDP_PORT_DEFAULT];
@@ -1453,16 +1477,19 @@ static int join_cancel_cb(void *ctx) {
         if (!display.length) display = mapName;
         t.stringValue = [NSString stringWithFormat:@"%@%@", display, m->co_op ? @"" : @" (not a co-op map)"];
         NSString *tipId = workshopId.length ? workshopId : (is_workshop_pack_id(pack) ? pack : nil);
-        t.toolTip = tipId.length
+        if (m->source == RT_LAN_MAP_BUILTIN)
+            t.toolTip = [NSString stringWithFormat:@"Built-in Portal 2 co-op level\nMap name: %s\nCourse: %s", m->name, m->pack];
+        else t.toolTip = tipId.length
             ? [NSString stringWithFormat:@"Workshop item: %@\nMap name: %s\nPack: %s", tipId, m->name, m->pack]
             : [NSString stringWithFormat:@"Map name: %s\nPack: %s", m->name, m->pack];
         t.textColor = m->co_op ? NSColor.labelColor : NSColor.systemOrangeColor;
     } else if ([ident isEqualToString:@"source"]) {
         const char *s = m->source == RT_LAN_MAP_LOCAL ? "local" :
-                        m->source == RT_LAN_MAP_WORKSHOP_CACHE ? "Workshop cache" : "Workshop";
+                        m->source == RT_LAN_MAP_WORKSHOP_CACHE ? "Workshop cache" :
+                        m->source == RT_LAN_MAP_BUILTIN ? "built-in" : "Workshop";
         t.stringValue = [NSString stringWithUTF8String:s];
     } else if ([ident isEqualToString:@"size"]) {
-        t.stringValue = format_size(m->size);
+        t.stringValue = m->source == RT_LAN_MAP_BUILTIN ? @"—" : format_size(m->size);
     } else if ([ident isEqualToString:@"pack"]) {
         if (m->workshop_id[0]) {
             t.stringValue = [NSString stringWithUTF8String:m->workshop_id];
@@ -1490,12 +1517,21 @@ static int join_cancel_cb(void *ctx) {
 }
 @end
 
+static int mac_lan_ui_supported(void) {
+    const rt_game_profile *profile = rt_game_profile_current();
+    // LAN co-op is Portal 2's co-op feature; Portal 1 and Half-Life games have
+    // no equivalent mode and should not expose the panel or F8 shortcut.
+    return profile && profile->name && !strcmp(profile->name, "portal2");
+}
+
 void rt_mac_lan_ui_poll(void) {
+    if (!mac_lan_ui_supported()) return;
     @autoreleasepool {
         [[P2MacLanManager shared] tick];
     }
 }
 
 void rt_mac_lan_ui_toggle(void) {
+    if (!mac_lan_ui_supported()) return;
     atomic_store(&toggle_requested, 1);
 }

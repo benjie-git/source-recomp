@@ -74,6 +74,38 @@ static void write_bsp(const char *path, const char *entities) {
     free(buf);
 }
 
+static void write_fake_vpk(const char *path, const char *const *map_names, size_t map_count) {
+    unsigned char tree[4096];
+    size_t used = 0;
+    memcpy(tree + used, "bsp", 4); used += 4;
+    memcpy(tree + used, "maps", 5); used += 5;
+    for (size_t i = 0; i < map_count; ++i) {
+        size_t n = strlen(map_names[i]) + 1;
+        assert(used + n + 18 < sizeof(tree));
+        memcpy(tree + used, map_names[i], n); used += n;
+        unsigned char *e = tree + used;
+        memset(e, 0, 18);
+        e[4] = 0; e[5] = 0;             // preload bytes
+        e[6] = 0xff; e[7] = 0x7f;       // inline data
+        e[16] = 0xff; e[17] = 0xff;     // terminator
+        used += 18;
+    }
+    tree[used++] = 0;   // end of file names
+    tree[used++] = 0;   // end of paths
+    tree[used++] = 0;   // end of extensions
+    unsigned char header[12];
+    uint32_t sig = 0x55aa1234u, version = 1, tree_size = (uint32_t)used;
+    memcpy(header, &sig, 4);
+    memcpy(header + 4, &version, 4);
+    memcpy(header + 8, &tree_size, 4);
+    unsigned char *buf = malloc(sizeof(header) + used);
+    assert(buf);
+    memcpy(buf, header, sizeof(header));
+    memcpy(buf + sizeof(header), tree, used);
+    write_file(path, buf, sizeof(header) + used);
+    free(buf);
+}
+
 static const rt_lan_map *find_map(const rt_lan_library *lib, const char *rel) {
     for (size_t i = 0; i < lib->count; ++i)
         if (!strcmp(lib->maps[i].rel_path, rel)) return &lib->maps[i];
@@ -272,4 +304,60 @@ RT_CHECK(lan_library_scan_and_manifest) {
 
     rt_lan_library_free(&lib);
     rm_rf(base);
+}
+
+RT_CHECK(lan_library_builtin_coop) {
+    char root[1024], game[1100], linux_root[1100], user[1100], mod_root[1200], vpk[1200], keep[1300];
+    tmp_root(root, sizeof(root));
+    snprintf(game, sizeof(game), "%s/game", root);
+    snprintf(linux_root, sizeof(linux_root), "%s/linux", root);
+    snprintf(user, sizeof(user), "%s/userdata", root);
+    snprintf(mod_root, sizeof(mod_root), "%s/portal2", user);
+    snprintf(keep, sizeof(keep), "%s/keep", linux_root);
+    write_file(keep, "x", 1);
+    snprintf(keep, sizeof(keep), "%s/keep", mod_root);
+    write_file(keep, "x", 1);
+
+    const char *vpk_base[] = {"mp_coop_beta", "not_a_coop_map", "mp_coop_alpha"};
+    const char *vpk_dlc[] = {"mp_coop_alpha", "mp_coop_gamma"};
+    snprintf(vpk, sizeof(vpk), "%s/portal2/pak01_dir.vpk", game);
+    write_fake_vpk(vpk, vpk_base, sizeof(vpk_base) / sizeof(*vpk_base));
+    snprintf(vpk, sizeof(vpk), "%s/portal2_dlc1/pak01_dir.vpk", game);
+    write_fake_vpk(vpk, vpk_dlc, sizeof(vpk_dlc) / sizeof(*vpk_dlc));
+    assert(rt_paths_init(game, linux_root, user) == 0);
+
+    char err[256] = "";
+    rt_lan_library lib;
+    rt_lan_scan_options opt = { .mod_root = mod_root, .workshop_root = NULL, .show_all = 0, .include_builtin = 1 };
+    assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
+    assert(lib.count == 3);
+    const rt_lan_map *alpha = find_map(&lib, "maps/mp_coop_alpha.bsp");
+    const rt_lan_map *beta = find_map(&lib, "maps/mp_coop_beta.bsp");
+    const rt_lan_map *gamma = find_map(&lib, "maps/mp_coop_gamma.bsp");
+    assert(alpha && beta && gamma);
+    assert(alpha->source == RT_LAN_MAP_BUILTIN && beta->source == RT_LAN_MAP_BUILTIN && gamma->source == RT_LAN_MAP_BUILTIN);
+    assert(alpha->co_op && beta->co_op && gamma->co_op);
+    assert(!strcmp(alpha->name, "mp_coop_alpha") && !strcmp(alpha->title, "Alpha"));
+    assert(!strcmp(beta->name, "mp_coop_beta") && !strcmp(beta->title, "Beta"));
+    assert(!strcmp(gamma->name, "mp_coop_gamma") && !strcmp(gamma->title, "Gamma"));
+    assert(alpha->order == 0 && beta->order == 1 && gamma->order == 2);
+
+    rt_lan_limits limits;
+    rt_lan_default_limits(&limits);
+    rt_lan_manifest m;
+    assert(rt_lan_library_build_manifest(&lib, alpha, 1, "Mac", "hosting", alpha->title,
+                                         RT_LAN_UDP_PORT_DEFAULT, &limits, &m, err, sizeof(err)) == 0);
+    assert(m.file_count == 0 && m.total_bytes == 0);
+    assert(!strcmp(m.map, alpha->title));
+    char *json = NULL;
+    size_t len = 0;
+    assert(rt_lan_manifest_serialize(&m, &json, &len) == 0);
+    rt_lan_manifest parsed;
+    assert(rt_lan_manifest_parse(json, len, &parsed, &limits, err, sizeof(err)) == 0);
+    assert(parsed.file_count == 0 && !strcmp(parsed.map, alpha->title));
+    free(json);
+    rt_lan_manifest_free(&parsed);
+    rt_lan_manifest_free(&m);
+    rt_lan_library_free(&lib);
+    rm_rf(root);
 }
