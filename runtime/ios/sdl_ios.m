@@ -124,7 +124,11 @@ static void push_text_input(NSString *text) {
 }
 @implementation P2HardwareTextInput
 - (BOOL)canBecomeFirstResponder { return YES; }
-- (void)insertText:(NSString *)text { rt_ios_hw_input_note(); push_text_input(text); }
+- (void)insertText:(NSString *)text {
+    rt_ios_hw_input_note();
+    if (rt_ios_lan_panel_open()) return;
+    push_text_input(text);
+}
 // When SDL has no GCKeyboard it receives keys from SDL_uikitview's presses
 // handlers; while this field is first responder those presses come here
 // instead, so forward them as SDL key events. UIPress.key.characters also
@@ -133,7 +137,10 @@ static void push_text_input(NSString *text) {
     if (@available(iOS 13.4, *)) {
         for (UIPress *press in presses) {
             if (!press.key) continue;
-            if (down) { rt_ios_hw_input_note(); push_text_input(press.key.characters); }
+            if (down) {
+                rt_ios_hw_input_note();
+                if (!rt_ios_lan_panel_open()) push_text_input(press.key.characters);
+            }
             if (!SDL_HasGCKeyboard())
                 SDL_SendKeyboardKey(down ? SDL_PRESSED : SDL_RELEASED, (SDL_Scancode)press.key.keyCode);
         }
@@ -448,8 +455,31 @@ int rt_ios_poll_event(SDL_Event *event) {
     rt_ios_game_state_poll();   // menus/chargement ou partie (game_state.c), pour les commandes tactiles
     sync_pointer(game_window);   // trackpad/souris : relatif en partie, absolu dans les menus
     sync_hardware_keyboard(game_window);   // clavier matériel : SDL_TEXTINPUT pour la console
-    int got = SDL_PollEvent(event);
-    if (!got || !event) return got;
+    int got;
+    for (;;) {
+        got = SDL_PollEvent(event);
+        if (!got || !event) return got;
+        if (rt_ios_lan_panel_open()) {
+            BOOL keyboard = event->type == SDL_KEYDOWN || event->type == SDL_KEYUP ||
+                            event->type == SDL_TEXTINPUT || event->type == SDL_TEXTEDITING ||
+                            event->type == SDL_KEYMAPCHANGED;
+            if (keyboard) {
+                if (event->type == SDL_KEYDOWN && !event->key.repeat) {
+                    SDL_Keycode sym = event->key.keysym.sym;
+                    SDL_Scancode sc = event->key.keysym.scancode;
+                    if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER ||
+                        sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER)
+                        rt_ios_lan_ui_key_enter();
+                    else if (sym == SDLK_ESCAPE || sc == SDL_SCANCODE_ESCAPE)
+                        rt_ios_lan_ui_key_escape();
+                }
+                // The join panel owns the keyboard while open: don't pass
+                // keys or text input through to the Source menus/HUD.
+                continue;
+            }
+        }
+        break;
+    }
     double rx, ry;
     engine_ratio(&rx, &ry);
     if (rt_ios_render_scale() <= 1 && rx == 1 && ry == 1) return got;

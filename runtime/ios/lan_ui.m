@@ -299,6 +299,16 @@ static NSString *size_text(uint64_t bytes) {
     [self hidePanel];
 }
 
+- (void)handleEnterKey {
+    if (!self.panelOpen) return;
+    if (self.joinButton.enabled) [self joinTapped:self.joinButton];
+}
+
+- (void)handleEscapeKey {
+    if (!self.panelOpen) return;
+    [self closePanel:nil];
+}
+
 - (void)hidePanel {
     if (!self.panelOpen) return;
     self.panelOpen = NO;
@@ -501,7 +511,7 @@ static int address_score(uint32_t ip) {
         [v removeFromSuperview];
     }
     if (!self.entries.count) {
-        UILabel *l = [self label:self.browsing ? @"Looking for nearby hosts…" : @"No nearby hosts. Enter an IP below."
+        UILabel *l = [self label:self.browsing ? @"Looking for nearby hosts…" : @"No nearby hosts."
                            size:13 bold:NO color:[UIColor colorWithWhite:0.7 alpha:1]];
         l.textAlignment = NSTextAlignmentCenter;
         [self.entriesStack addArrangedSubview:l];
@@ -762,6 +772,22 @@ static P2LanOverlayView *overlay;
 void rt_ios_lan_ui_bring_to_front(void) {
     if (overlay && overlay.superview && overlay.superview.subviews.lastObject != overlay)
         [overlay.superview bringSubviewToFront:overlay];
+}
+
+void rt_ios_lan_ui_key_enter(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ rt_ios_lan_ui_key_enter(); });
+        return;
+    }
+    if (overlay && rt_ios_lan_panel_open()) [overlay handleEnterKey];
+}
+
+void rt_ios_lan_ui_key_escape(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ rt_ios_lan_ui_key_escape(); });
+        return;
+    }
+    if (overlay && rt_ios_lan_panel_open()) [overlay handleEscapeKey];
 }
 
 static int ios_lan_ui_supported(void) {

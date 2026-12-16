@@ -183,8 +183,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSButton *hostButton;
 @property (nonatomic, strong) NSButton *stopButton;
-@property (nonatomic, strong) NSButton *showAllCheck;
-@property (nonatomic, strong) NSButton *showBuiltinCheck;
+@property (nonatomic, strong) NSSegmentedControl *mapTabs;
 @property (nonatomic, strong) NSButton *refreshButton;
 @property (nonatomic, strong) NSButton *importButton;
 @property (nonatomic, strong) NSNetService *service;
@@ -382,18 +381,17 @@ static int host_udp_ready(const char *host, int port) {
     NSStackView *top = [[NSStackView alloc] init];
     top.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     top.spacing = 8;
-    NSTextField *title = [NSTextField labelWithString:@"Co-op maps"];
-    title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    [top addArrangedSubview:title];
+    self.mapTabs = [NSSegmentedControl segmentedControlWithLabels:@[@"Built-in maps", @"Workshop maps"]
+                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                           target:self
+                                                           action:@selector(mapTabChanged:)];
+    self.mapTabs.selectedSegment = 0;
+    [top addArrangedSubview:self.mapTabs];
     NSView *spacer = [NSView new];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [top addArrangedSubview:spacer];
-    self.showAllCheck = [NSButton checkboxWithTitle:@"Show all maps" target:self action:@selector(showAllChanged:)];
-    self.showBuiltinCheck = [NSButton checkboxWithTitle:@"Built-in co-op" target:self action:@selector(showBuiltinChanged:)];
     self.refreshButton = [self makeButton:@"Refresh" action:@selector(refreshClicked:)];
     self.importButton = [self makeButton:@"Import map…" action:@selector(importClicked:)];
-    [top addArrangedSubview:self.showAllCheck];
-    [top addArrangedSubview:self.showBuiltinCheck];
     [top addArrangedSubview:self.refreshButton];
     [top addArrangedSubview:self.importButton];
     [root addArrangedSubview:top];
@@ -659,9 +657,14 @@ static BOOL is_workshop_pack_id(NSString *s) {
     self.modRoot = [self computeModRoot];
     char workshop[1024] = "";
     rt_lan_default_workshop_root(workshop, sizeof(workshop));
-    BOOL builtinOnly = self.showBuiltinCheck.state == NSControlStateValueOn;
-    rt_lan_scan_options opt = { self.modRoot.UTF8String, builtinOnly ? NULL : (workshop[0] ? workshop : NULL),
-                                self.showAllCheck.state == NSControlStateValueOn, builtinOnly ? 1 : 0 };
+    BOOL builtinTab = self.mapTabs.selectedSegment == 0;
+    rt_lan_scan_options opt = {
+        .mod_root = self.modRoot.UTF8String,
+        .workshop_root = builtinTab ? NULL : (workshop[0] ? workshop : NULL),
+        .show_all = 0,
+        .include_builtin = builtinTab ? 1 : 0,
+        .builtin_only = builtinTab ? 1 : 0,
+    };
     rt_lan_library next;
     char err[256] = "";
     unsigned saved = rt_guest_suspend();
@@ -729,8 +732,14 @@ static void set_host_error(NSString *title, NSString *message) {
     [self showPanel];
 }
 
+- (void)focusGameWindow {
+    if (!self.gameWindow || !self.gameWindow.isVisible) [self ensureWindowAndButton];
+    if (self.gameWindow) [self.gameWindow makeKeyAndOrderFront:nil];
+}
+
 - (void)hidePanel {
     if (self.panel.isVisible) [self.panel orderOut:nil];
+    [self focusGameWindow];
     [self stopBrowsing];
 }
 
@@ -750,11 +759,7 @@ static void set_host_error(NSString *title, NSString *message) {
     if (self.tabs.selectedTabViewItem == self.joinTab) [self startBrowsing];
 }
 
-- (void)showAllChanged:(id)sender {
-    (void)sender;
-    [self refreshLibrary];
-}
-- (void)showBuiltinChanged:(id)sender {
+- (void)mapTabChanged:(id)sender {
     (void)sender;
     [self refreshLibrary];
 }
@@ -784,6 +789,8 @@ static void set_host_error(NSString *title, NSString *message) {
         [self showError:@"Import failed" message:[NSString stringWithUTF8String:err]];
         return;
     }
+    // Imported maps are listed in the Workshop/local tab.
+    self.mapTabs.selectedSegment = 1;
     [self refreshLibrary];
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Imported %s.", name];
 }
@@ -894,7 +901,7 @@ static void set_host_error(NSString *title, NSString *message) {
     snprintf(root, sizeof(root), "%s", self.modRoot.UTF8String);
     if (rt_lan_server_start(&server, NULL, RT_LAN_HTTP_PORT_DEFAULT, root, &limits, err, sizeof(err)) < 0) {
         server = NULL;
-        // Port 27016 may be busy; fall back to an ephemeral port (manual IP users can enter ip:port).
+        // Port 27016 may be busy; fall back to an ephemeral port.
         if (rt_lan_server_start(&server, NULL, 0, root, &limits, err, sizeof(err)) < 0)
             server = NULL;
     }
@@ -1055,6 +1062,7 @@ static void set_host_error(NSString *title, NSString *message) {
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [self stopBrowsing];
+    [self focusGameWindow];
 }
 - (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)tabViewItem {
     (void)tabView;
@@ -1498,7 +1506,18 @@ static int join_cancel_cb(void *ctx) {
             t.stringValue = [NSString stringWithUTF8String:m->pack];
         }
     }
-    return t;
+    // The host table's text cells are pinned to the row's vertical center;
+    // returning a bare NSTextField aligns the label at the top of the cell.
+    NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSZeroRect];
+    t.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell addSubview:t];
+    cell.textField = t;
+    [NSLayoutConstraint activateConstraints:@[
+        [t.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+        [t.trailingAnchor constraintLessThanOrEqualToAnchor:cell.trailingAnchor constant:-4],
+        [t.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+    ]];
+    return cell;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     if (notification.object != self.joinTable) return;

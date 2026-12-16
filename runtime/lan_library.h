@@ -36,6 +36,7 @@ typedef struct {
     const char *workshop_root; // optional steamapps/workshop/content/620
     int show_all;              // include maps outside the mp_coop_ filter
     int include_builtin;       // include the built-in Portal 2 co-op campaign
+    int builtin_only;          // scan only the built-in Portal 2 co-op campaign
 } rt_lan_scan_options;
 
 int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
