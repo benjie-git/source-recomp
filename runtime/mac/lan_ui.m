@@ -1053,6 +1053,14 @@ static void set_host_error(NSString *title, NSString *message) {
         [self hidePanel];
     }
     [self ensureWindowAndButton];
+    if (self.panel.isVisible && self.tabs.selectedTabViewItem == self.joinTab && !self.hosting) {
+        if (!self.selectedJoinEntry && self.joinEntries.count) {
+            self.selectedJoinEntry = self.joinEntries.firstObject;
+            [self rebuildJoinEntries];
+        } else {
+            [self updateJoinDetail];
+        }
+    }
     if (self.hosting && self.server && rt_lan_server_done(self.server)) {
         if (self.waitingForClient) {
             self.waitingForClient = NO;
@@ -1228,7 +1236,8 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *map = txt_value(txt, @"map");
     NSString *udp = txt_value(txt, @"udp");
     NSString *builtin = txt_value(txt, @"builtin");
-    BOOL isBuiltin = builtin.length && [builtin hasPrefix:@"1"];
+    BOOL isBuiltin = (builtin.length && [builtin hasPrefix:@"1"]) ||
+                     (!builtin.length && sender.port == RT_LAN_UDP_PORT_DEFAULT);
     const rt_game_profile *profile = rt_game_profile_current();
     NSString *myGame = [NSString stringWithUTF8String:profile->name];
     NSString *myMod = [NSString stringWithUTF8String:profile->mod];
@@ -1268,9 +1277,53 @@ static void set_host_error(NSString *title, NSString *message) {
     }
     [self rebuildJoinEntries];
     [self fetchJoinInfo:entry];
+    __weak P2MacLanManager *weakSelf = self;
+    __weak NSNetService *weakSender = sender;
+    [self scheduleAfter:0.35 block:^{
+        P2MacLanManager *strong = weakSelf;
+        NSNetService *svc = weakSender;
+        if (strong && svc && [strong.joinEntries containsObject:entry]) {
+            [strong netService:svc didUpdateTXTRecordData:svc.TXTRecordData];
+        }
+    }];
 }
 - (void)netServiceDidStop:(NSNetService *)sender {
     (void)sender;
+}
+
+// TXT data can arrive after address resolution. Re-apply it to an existing
+// row so a built-in host is recognized even when the first resolution had no
+// TXT record (otherwise we would try HTTP against its UDP port and leave the
+// Download & Join button disabled).
+- (void)netService:(NSNetService *)sender didUpdateTXTRecordData:(NSData *)data {
+    (void)data;
+    P2MacJoinEntry *entry = nil;
+    for (P2MacJoinEntry *e in self.joinEntries)
+        if ([e.name isEqualToString:sender.name]) { entry = e; break; }
+    if (!entry) return;
+    NSDictionary<NSString *, NSData *> *txt = [NSNetService dictionaryFromTXTRecordData:sender.TXTRecordData];
+    NSString *map = txt_value(txt, @"map");
+    NSString *state = txt_value(txt, @"state");
+    NSString *udp = txt_value(txt, @"udp");
+    NSString *builtin = txt_value(txt, @"builtin");
+    BOOL isBuiltin = (builtin.length && [builtin hasPrefix:@"1"]) ||
+                     (!builtin.length && sender.port == RT_LAN_UDP_PORT_DEFAULT);
+    if (map.length) entry.mapName = map;
+    if (state.length) entry.state = state;
+    if (udp.length) entry.udpPort = udp.intValue;
+    BOOL wasBuiltin = entry.builtinHost;
+    entry.builtinHost = isBuiltin;
+    if (isBuiltin) {
+        entry.infoLoaded = YES;
+        entry.infoValid = YES;
+        entry.totalBytes = 0;
+        entry.fileCount = 0;
+        entry.error = nil;
+        [self rebuildJoinEntries];
+        if (self.selectedJoinEntry == entry) [self updateJoinDetail];
+    } else if (wasBuiltin) {
+        [self fetchJoinInfo:entry];
+    }
 }
 
 - (void)fetchJoinInfo:(P2MacJoinEntry *)entry {
