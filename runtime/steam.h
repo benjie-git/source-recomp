@@ -33,6 +33,14 @@ void steam_ret_sret(CPU *c, uint32_t sret, uint64_t value);  // écrit *sret, ea
 uint32_t steam_guest_string(CPU *c, const char *value);      // copie invitée stable, 0 si NULL
 uint32_t steam_proxy(CPU *c, void *host, const char *version);
 
+// Workshop (#72) : Portal 2 télécharge chaque carte abonnée dans le tas invité
+// (UGCDownload puis UGCRead) et les garde. Un nouveau téléchargement n'est
+// lancé que s'il reste plus de `reserve` octets : sinon UGCDownload rend
+// k_uAPICallInvalid, le jeu passe à la suite et le lancement suivant reprend.
+int steam_is_ugc_download(const char *name);   // "STEAMREMOTESTORAGE_INTERFACE_VERSION0xx::UGCDownload"
+uint32_t steam_ugc_reserve(void);              // P2_UGC_HEAP_RESERVE_MB, 256 Mio par défaut
+int steam_ugc_download_allowed(uint32_t headroom, uint32_t reserve);
+
 // Introspection pour les tests.
 const char *steam_dylib_path(void);
 // Valeur d'une clé de premier niveau d'un texte JSON (config/local.json) ; 0 si absente.

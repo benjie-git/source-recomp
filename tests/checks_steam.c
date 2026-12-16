@@ -600,3 +600,30 @@ RT_CHECK(steam_absent_client_exits_cleanly) {
     assert(strstr(unknown, "SteamAPI_Init failed") && strstr(unknown, "Check that Steam is running"));
     assert(absent[strlen(absent) - 1] == '\n' && running[strlen(running) - 1] == '\n' && unknown[strlen(unknown) - 1] == '\n');
 }
+
+// #72 : un téléchargement Workshop n'est lancé que s'il reste de la place dans
+// le tas invité au-delà de la réserve.
+RT_CHECK(steam_workshop_downloads_keep_a_heap_reserve) {
+    assert(steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCDownload"));
+    assert(steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION014::UGCDownload"));
+    assert(!steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCDownloadToLocation"));
+    assert(!steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCRead"));
+    assert(!steam_is_ugc_download("STEAMUGC_INTERFACE_VERSION010::UGCDownload"));
+    assert(!steam_is_ugc_download(NULL));
+    unsetenv("P2_UGC_HEAP_RESERVE_MB");
+    assert(steam_ugc_reserve() == 256u << 20);
+    setenv("P2_UGC_HEAP_RESERVE_MB", "64", 1);
+    assert(steam_ugc_reserve() == 64u << 20);
+    setenv("P2_UGC_HEAP_RESERVE_MB", "lots", 1);
+    assert(steam_ugc_reserve() == 256u << 20);
+    unsetenv("P2_UGC_HEAP_RESERVE_MB");
+    assert(steam_ugc_download_allowed(300u << 20, 256u << 20));
+    assert(!steam_ugc_download_allowed(256u << 20, 256u << 20));
+    assert(!steam_ugc_download_allowed(10u << 20, 256u << 20));
+    // La marge suit les allocations du tas invité.
+    uint32_t before = rt_heap_headroom();
+    assert(before > (64u << 20));
+    uint32_t block = rt_alloc(32u << 20);
+    assert(block && rt_heap_headroom() <= before - (32u << 20));
+    assert(rt_free(block) == 0 && rt_heap_headroom() == before);
+}

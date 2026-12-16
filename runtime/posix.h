@@ -63,6 +63,7 @@ int rt_guest_realpath(const char *path, char out[PATH_MAX]);
 
 // Statistiques du tas invité glibc (heap.c).
 void rt_heap_info(uint32_t *arena, uint32_t *used, uint32_t *free_bytes, uint32_t *free_blocks);
+uint32_t rt_heap_headroom(void);   // octets encore disponibles jusqu'à la fin du tas
 
 int rt_path_windows_binary(const char *relative);   // .dll/.exe/.asi/.flt... de la copie Windows, sauf greffon traduit
 int rt_path_is_game_source(const char *host);
