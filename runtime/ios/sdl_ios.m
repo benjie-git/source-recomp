@@ -81,7 +81,11 @@ void rt_ios_view_set_scale(void *uiview, float wanted) {
 void rt_ios_touch_controls_attach(SDL_Window *window);
 void rt_ios_game_state_poll(void);
 int rt_ios_game_ui_visible(void);   // game_state.c: menus/loading or gameplay
+int rt_ios_lan_panel_open(void);   // lan_ui.m: LAN co-op panel displayed
 int rt_ios_pointer_active(void);   // touch_controls.m: pointer hover has reached the overlay
+void rt_input_nudge_mouse(void);   // sdl_input.c: switch Source out of gamepad input mode
+void rt_ios_hw_input_note(void);
+int rt_ios_hw_input_recent(void);
 extern int SDL_SendMouseMotion(SDL_Window *, int, int, int, int);
 extern int SDL_SendKeyboardKey(Uint8, SDL_Scancode);
 extern SDL_bool SDL_HasGCKeyboard(void);
@@ -120,7 +124,7 @@ static void push_text_input(NSString *text) {
 }
 @implementation P2HardwareTextInput
 - (BOOL)canBecomeFirstResponder { return YES; }
-- (void)insertText:(NSString *)text { push_text_input(text); }
+- (void)insertText:(NSString *)text { rt_ios_hw_input_note(); push_text_input(text); }
 // When SDL has no GCKeyboard it receives keys from SDL_uikitview's presses
 // handlers; while this field is first responder those presses come here
 // instead, so forward them as SDL key events. UIPress.key.characters also
@@ -129,7 +133,7 @@ static void push_text_input(NSString *text) {
     if (@available(iOS 13.4, *)) {
         for (UIPress *press in presses) {
             if (!press.key) continue;
-            if (down) push_text_input(press.key.characters);
+            if (down) { rt_ios_hw_input_note(); push_text_input(press.key.characters); }
             if (!SDL_HasGCKeyboard())
                 SDL_SendKeyboardKey(down ? SDL_PRESSED : SDL_RELEASED, (SDL_Scancode)press.key.keyCode);
         }
@@ -200,9 +204,84 @@ static void sync_hardware_keyboard(SDL_Window *window) {
 // pointer. The touch overlay has its own UIPointerInteraction for trackpads
 // reported as pointer touches rather than GCMouse. Buttons and scroll stay
 // with SDL's GCMouse handlers.
-static GCMouse *wrapped_mouse;
 static void (^wrapped_mouse_handler)(GCMouseInput *, float, float);
+static int wrapped_mice_count;
+static _Atomic Uint64 gcmouse_motion_ms;
+int rt_ios_gcmouse_recent(void) {
+    Uint64 at = atomic_load(&gcmouse_motion_ms);
+    return at && SDL_GetTicks64() - at < 200;
+}
+static BOOL pointer_motion_wanted(void) {
+    return !rt_ios_game_ui_visible() && !rt_ios_app_state() && !rt_ios_lan_panel_open();
+}
 static _Atomic int pointer_lock_requested;
+static Uint64 pointer_lock_retry_ms;
+static _Atomic int keyboard_attached, mouse_attached;
+static NSMutableSet<GCMouse *> *attached_mice;
+static id keyboard_connect_observer, keyboard_disconnect_observer;
+static id mouse_connect_observer, mouse_disconnect_observer;
+static _Atomic Uint64 hw_activity_ms;
+void rt_ios_hw_input_note(void) { atomic_store(&hw_activity_ms, SDL_GetTicks64()); }
+int rt_ios_hw_input_recent(void) {
+    Uint64 at = atomic_load(&hw_activity_ms);
+    return at && SDL_GetTicks64() - at < 1000;
+}
+// Xcode 27's Device Hub "Simulate Hardware Keyboard" exposes a virtual
+// "Generic Keyboard" even with no keyboard attached; real keyboard events then
+// lose their connect/disconnect notifications. Ignore that virtual device.
+static BOOL keyboard_is_real(GCKeyboard *keyboard) {
+    if (!keyboard) return NO;
+    NSString *vendor = keyboard.vendorName;
+    return !(vendor && [vendor isEqualToString:@"Generic Keyboard"]);
+}
+int rt_ios_keyboard_attached(void) { return atomic_load(&keyboard_attached); }
+int rt_ios_mouse_attached(void) { return atomic_load(&mouse_attached); }
+int rt_ios_pointing_input_attached(void) {
+    return rt_ios_keyboard_attached() || rt_ios_mouse_attached() || rt_ios_pointer_active();
+}
+// Track attachment from the GameController notifications: coalescedKeyboard
+// and mice can stay non-nil after a keyboard/trackpad is detached, so polling
+// them alone keeps the touch controls hidden forever.
+static void init_device_notifications(void) {
+    if (keyboard_connect_observer) return;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSOperationQueue *main = NSOperationQueue.mainQueue;
+    if (@available(iOS 14.0, *)) {
+        GCKeyboard *keyboard = GCKeyboard.coalescedKeyboard;
+        atomic_store(&keyboard_attached, keyboard_is_real(keyboard));
+        if (keyboard) fprintf(stderr, "[ios] keyboard at startup: %s (vendor %s)\n",
+                              keyboard_is_real(keyboard) ? "real" : "ignored virtual",
+                              keyboard.vendorName.UTF8String ?: "(nil)");
+        attached_mice = [NSMutableSet setWithArray:GCMouse.mice];
+        atomic_store(&mouse_attached, attached_mice.count > 0);
+        fprintf(stderr, "[ios] devices at startup: %d mouse(s)\n", (int)attached_mice.count);
+        keyboard_connect_observer = [center addObserverForName:GCKeyboardDidConnectNotification object:nil queue:main
+            usingBlock:^(NSNotification *note) {
+                GCKeyboard *k = [note.object isKindOfClass:GCKeyboard.class] ? note.object : GCKeyboard.coalescedKeyboard;
+                if (keyboard_is_real(k)) atomic_store(&keyboard_attached, 1);
+                fprintf(stderr, "[ios] keyboard %s (vendor %s)\n",
+                        keyboard_is_real(k) ? "attached" : "ignored virtual", k.vendorName.UTF8String ?: "(nil)");
+            }];
+        keyboard_disconnect_observer = [center addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:main
+            usingBlock:^(NSNotification *note) {
+                (void)note;
+                atomic_store(&keyboard_attached, keyboard_is_real(GCKeyboard.coalescedKeyboard));
+                fprintf(stderr, "[ios] keyboard detached\n");
+            }];
+        mouse_connect_observer = [center addObserverForName:GCMouseDidConnectNotification object:nil queue:main
+            usingBlock:^(NSNotification *note) {
+                if (note.object) [attached_mice addObject:note.object];
+                atomic_store(&mouse_attached, attached_mice.count > 0);
+                fprintf(stderr, "[ios] mouse/trackpad attached\n");
+            }];
+        mouse_disconnect_observer = [center addObserverForName:GCMouseDidDisconnectNotification object:nil queue:main
+            usingBlock:^(NSNotification *note) {
+                if (note.object) [attached_mice removeObject:note.object];
+                atomic_store(&mouse_attached, attached_mice.count > 0);
+                fprintf(stderr, "[ios] mouse/trackpad detached\n");
+            }];
+    }
+}
 static void install_pointer_lock(UIViewController *controller) {
     if (!controller) return;
     if (@available(iOS 14.0, *)) {
@@ -223,25 +302,32 @@ static void install_pointer_lock(UIViewController *controller) {
 }
 static void sync_pointer(SDL_Window *window) {
     if (!window) return;
-    BOOL mouse = NO, keyboard = NO;
-    if (@available(iOS 14.0, *)) mouse = GCMouse.mice.count > 0;
-    if (@available(iOS 14.0, *)) keyboard = GCKeyboard.coalescedKeyboard != nil;
-    if (mouse) {
-        GCMouse *m = GCMouse.mice.firstObject;
-        GCMouseInput *input = m.mouseInput;
-        if (m != wrapped_mouse || input.mouseMovedHandler != wrapped_mouse_handler) {
-            wrapped_mouse = m;
+    BOOL gcmouse = NO;
+    if (@available(iOS 14.0, *)) gcmouse = GCMouse.mice.count > 0;
+    if (gcmouse) {
+        if (!wrapped_mouse_handler) {
             wrapped_mouse_handler = ^(GCMouseInput *mouseInput, float deltaX, float deltaY) {
                 (void)mouseInput;
-                if (rt_ios_game_ui_visible() || !game_window) return;
+                if (!pointer_motion_wanted() || !game_window) return;
+                rt_ios_hw_input_note();
+                atomic_store(&gcmouse_motion_ms, SDL_GetTicks64());
                 SDL_SendMouseMotion(game_window, 0, 1, (int)lroundf(deltaX), (int)lroundf(-deltaY));
             };
-            input.mouseMovedHandler = wrapped_mouse_handler;
-            fprintf(stderr, "[ios] mouse connected: relative motion in gameplay\n");
         }
-    } else if (wrapped_mouse) {
-        wrapped_mouse = nil;
-        wrapped_mouse_handler = nil;
+        int count = 0;
+        for (GCMouse *m in GCMouse.mice) {
+            if (!m.mouseInput) continue;
+            ++count;
+            if (m.mouseInput.mouseMovedHandler != wrapped_mouse_handler)
+                m.mouseInput.mouseMovedHandler = wrapped_mouse_handler;
+        }
+        if (count != wrapped_mice_count) {
+            wrapped_mice_count = count;
+            fprintf(stderr, "[ios] mouse connected: relative motion in gameplay (%d)\n", count);
+        }
+    } else if (wrapped_mice_count) {
+        wrapped_mice_count = 0;
+        atomic_store(&gcmouse_motion_ms, 0);
         fprintf(stderr, "[ios] mouse disconnected\n");
     }
     // Pointer lock: keeps the pointer hidden and gives unbounded motion (the
@@ -258,12 +344,14 @@ static void sync_pointer(SDL_Window *window) {
         controller = uiwindow.rootViewController;
         if (@available(iOS 14.0, *)) locked = uiwindow.windowScene.pointerLockState.isLocked;
     }
+    BOOL mouse = rt_ios_mouse_attached(), keyboard = rt_ios_keyboard_attached();
     BOOL pointer = mouse || keyboard || rt_ios_pointer_active();
-    BOOL want_relative = pointer && !rt_ios_game_ui_visible();
+    BOOL want_relative = pointer && pointer_motion_wanted();
     static int relative = -1;
     if ((int)want_relative != relative) {
         if (SDL_SetRelativeMouseMode(want_relative ? SDL_TRUE : SDL_FALSE) == 0) {
             relative = want_relative;
+            if (want_relative) rt_input_nudge_mouse();   // leave Source's gamepad input mode
             fprintf(stderr, "[ios] pointer lock %s (%s)\n", want_relative ? "requested" : "released",
                     mouse ? "mouse" : keyboard ? "keyboard" : "trackpad");
         }
@@ -276,9 +364,15 @@ static void sync_pointer(SDL_Window *window) {
         if (@available(iOS 14.0, *)) {
             install_pointer_lock(controller);
             int wanted = want_relative ? 1 : 0;
-            if (atomic_load(&pointer_lock_requested) != wanted) {
+            Uint64 now = SDL_GetTicks64();
+            BOOL changed = atomic_load(&pointer_lock_requested) != wanted;
+            // UIKit can refuse or drop the lock (app switch, system UI, LAN
+            // panel): keep asking periodically while gameplay wants it.
+            BOOL retry = wanted && !locked && now - pointer_lock_retry_ms >= 500;
+            if (changed || retry) {
                 atomic_store(&pointer_lock_requested, wanted);
                 [controller setNeedsUpdateOfPrefersPointerLocked];
+                if (retry) pointer_lock_retry_ms = now;
             }
             static int logged_lock = -1;
             if ((int)locked != logged_lock) {
@@ -296,6 +390,7 @@ SDL_Window *rt_ios_create_window(const char *title, int x, int y, int w, int h, 
     // on attend la scène avant, et on l'y rattache dès la création.
     rt_ios_scene_wait(5);
     rt_ios_scene_ignore_screen_changes();   // plier le Duo débranche un écran : SDL plantait
+    init_device_notifications();
     SDL_Window *window = SDL_CreateWindow(title, x, y, down(w), down(h), flags);
     rt_ios_scene_adopt(window);
     game_window = window;

@@ -670,7 +670,7 @@ static BOOL is_workshop_pack_id(NSString *s) {
     [self loadWorkshopTitles];
     [self.checked removeAllObjects];
     for (size_t i = 0; i < self.library.count; ++i)
-        [self.checked addObject:@(self.library.maps[i].co_op ? 1 : 0)];
+        [self.checked addObject:@(0)];   // all unchecked: pick only the level(s) to host
     NSDictionary<NSString *, NSString *> *folderIds = steam_subscribed_folder_ids();
     if (folderIds.count) {
         for (size_t i = 0; i < self.library.count; ++i) {
@@ -1158,6 +1158,9 @@ static void set_host_error(NSString *title, NSString *message) {
         entry = [P2MacJoinEntry new];
         entry.name = sender.name;
         [self.joinEntries addObject:entry];
+        // Select the first server, but never replace an existing selection
+        // when more servers show up.
+        if (!self.selectedJoinEntry) self.selectedJoinEntry = entry;
     }
     entry.address = address;
     entry.port = (int)sender.port;

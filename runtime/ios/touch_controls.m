@@ -61,8 +61,16 @@
 #include "lan_ui.h"
 
 int rt_ios_game_ui_visible(void);   // game_state.c
-static _Atomic int pointer_active;
-int rt_ios_pointer_active(void) { return atomic_load(&pointer_active); }
+int rt_ios_keyboard_attached(void);   // sdl_ios.m: notification-tracked devices
+int rt_ios_mouse_attached(void);
+void rt_ios_hw_input_note(void);   // sdl_ios.m: real hardware key/pointer input seen
+int rt_ios_hw_input_recent(void);
+int rt_ios_pointing_input_attached(void);
+static _Atomic Uint64 pointer_active_ms;
+int rt_ios_pointer_active(void) {
+    Uint64 at = atomic_load(&pointer_active_ms);
+    return at && SDL_GetTicks64() - at < 1000;
+}
 extern _Atomic unsigned long rt_ios_frames;  // gl_ios.m : images présentées
 extern _Atomic int rt_ios_metal_active;      // metal_ios.m : rendu Direct3D 9 en cours
 void rt_ios_move_response_linear(int on);
@@ -227,6 +235,7 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
 @end
 extern int SDL_SendMouseMotion(SDL_Window *, int, int, int, int);
 extern SDL_bool SDL_HasGCMouse(void);
+int rt_ios_gcmouse_recent(void);   // sdl_ios.m: a GCMouse sent motion just now
 
 @implementation P2TouchControls {
     SDL_Window *window;
@@ -276,6 +285,8 @@ extern SDL_bool SDL_HasGCMouse(void);
     FpsKey fpsKey;            // ce qu'il montre : redessiné seulement quand cela change
     CGPoint pointerAt;        // dernier point du pointeur (trackpad/souris non GCMouse)
     BOOL pointerSeen;
+    CFTimeInterval deviceCheckAt; // last periodic device check
+    BOOL touchModeOverride;       // touch screen used since last hardware input
 }
 
 - (instancetype)initWithWindow:(SDL_Window *)sdlWindow host:(UIView *)hostView {
@@ -313,21 +324,25 @@ extern SDL_bool SDL_HasGCMouse(void);
 }
 
 - (void)devicesChanged {
+    if (![NSThread isMainThread]) {
+        __weak P2TouchControls *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf devicesChanged]; });
+        return;
+    }
     BOOL gamepad = NO;
     for (GCController *c in GCController.controllers) gamepad |= c.extendedGamepad != nil;
     // Manette que le jeu verra (sauf pilote MFi de SDL coupé, SDL_JOYSTICK_MFI=0).
     physicalPad = gamepad && SDL_GetHintBoolean(SDL_HINT_JOYSTICK_MFI, SDL_TRUE);
-    BOOL pointer = NO;
-    if (@available(iOS 14.0, *)) pointer = GCMouse.mice.count > 0;
-    BOOL any = gamepad || GCKeyboard.coalescedKeyboard != nil || pointer;
+    BOOL pointer = rt_ios_mouse_attached() != 0;
+    if (touchModeOverride && rt_ios_hw_input_recent()) touchModeOverride = NO;
+    BOOL any = gamepad || rt_ios_keyboard_attached() || pointer || rt_ios_pointer_active();
+    if (touchModeOverride) any = NO;
     if (rt_ios_env_flag("P2_TOUCH_CONTROLS", 0)) any = NO;   // 1 : jamais cachée (essais sur simulateur)
     if (any != concealed) { concealed = any; [self setNeedsRender]; }
 }
 // Keyboard or trackpad in use: the overlay stays hidden even if the screen is touched.
 static BOOL pointing_input_attached(void) {
-    if (GCKeyboard.coalescedKeyboard != nil) return YES;
-    if (@available(iOS 14.0, *)) return GCMouse.mice.count > 0;
-    return NO;
+    return rt_ios_pointing_input_attached() != 0;
 }
 
 // Change d'hôte (fenêtre de SDL ou moitié basse du portrait) sans attendre l'image suivante : le
@@ -352,6 +367,10 @@ static BOOL pointing_input_attached(void) {
     BOOL split = host != sdlHost;
     if (split != splitLayout) { splitLayout = split; [self invalidateLayout]; [self releaseAll]; }
     CFTimeInterval now = CACurrentMediaTime();
+    // Don't rely only on GameController notifications (some disconnects do
+    // not send any): re-read devices periodically so the touch controls come
+    // back when the keyboard/trackpad is removed.
+    if (now - deviceCheckAt >= 0.2) { deviceCheckAt = now; [self devicesChanged]; }
     // App inactive (lifecycle_ios.m, pause servant la boucle d'UIKit) : comme en
     // menu, doigts relâchés et plus aucune entrée envoyée au jeu.
     BOOL ui = rt_ios_game_ui_visible() != 0 || rt_ios_app_state() || rt_ios_lan_panel_open();
@@ -726,7 +745,7 @@ static UIImage *icon_image(NSString *symbol, CGFloat point_size) {
 // manette branchée en cours de partie.
 - (void)syncPad {
     if (rt_ios_touch_test_wasd()) padRefused = YES;   // essai témoin : touches W/A/S/D
-    BOOL wanted = !physicalPad && !padRefused && SDL_WasInit(SDL_INIT_GAMECONTROLLER);
+    BOOL wanted = !concealed && !physicalPad && !padRefused && SDL_WasInit(SDL_INIT_GAMECONTROLLER);
     if (wanted && !pad) {
         if (!(pad = virtual_pad())) padRefused = YES;
         rt_ios_move_response_linear(pad != NULL);
@@ -791,9 +810,10 @@ static void backtap_touches(NSSet<UITouch *> *touches) {
                          defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
     (void)interaction; (void)defaultRegion;
     if (request) {
-        atomic_store(&pointer_active, 1);
+        atomic_store(&pointer_active_ms, SDL_GetTicks64());
+        rt_ios_hw_input_note();
         CGPoint p = request.location;
-        if (!SDL_HasGCMouse() && !menu) {
+        if (!rt_ios_gcmouse_recent() && !menu) {
             if (pointerSeen) {
                 Sint32 dx = (Sint32)lround(p.x - pointerAt.x), dy = (Sint32)lround(p.y - pointerAt.y);
                 if (dx || dy) {
@@ -838,7 +858,10 @@ static void pointer_mouse_button(P2TouchControls *self, UIEvent *event, BOOL dow
             continue;
         }
         anyDirect = YES;
-        if (concealed && pointing_input_attached()) continue;   // overlay hidden for keyboard/trackpad
+        // Overlay hidden for keyboard/trackpad: ignore screen touches while
+        // hardware input is still active, but let a touch bring the controls
+        // back if the keyboard/trackpad is gone (e.g. missed disconnect).
+        if (concealed && pointing_input_attached() && rt_ios_hw_input_recent()) continue;
         P2Finger *f = [P2Finger new];
         f.start = f.at = [t locationInView:self];
         // Coin haut gauche : affiche ou masque le compteur d'images, choix gardé
@@ -866,7 +889,11 @@ static void pointer_mouse_button(P2TouchControls *self, UIEvent *event, BOOL dow
         [fingers setObject:f forKey:t];
     }
     if (anyDirect) {
-        if (!pointing_input_attached()) concealed = NO;   // a finger brings back the overlay hidden for a controller
+        if (!pointing_input_attached() || !rt_ios_hw_input_recent()) {
+            touchModeOverride = YES;
+            concealed = NO;   // a finger brings back the overlay hidden for a controller/keyboard
+            [self setNeedsRender];
+        }
         backtap_touches(touches);
     }
     [self updateMove]; [self setNeedsRender];

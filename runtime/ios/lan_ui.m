@@ -428,6 +428,9 @@ static int address_score(uint32_t ip) {
         entry = [P2LanEntry new];
         entry.name = sender.name;
         [self.entries addObject:entry];
+        // Select the first server, but never replace an existing selection
+        // when more servers show up.
+        if (!self.selectedEntry) self.selectedEntry = entry;
     }
     entry.address = address;
     entry.port = (int)sender.port;
@@ -438,6 +441,7 @@ static int address_score(uint32_t ip) {
     entry.remoteMod = mod;
     entry.error = nil;
     [self rebuildEntries];
+    [self updateDetail];
     [self fetchInfoForEntry:entry];
 }
 
