@@ -394,12 +394,15 @@ static NSString *size_text(uint64_t bytes) {
 - (void)tick {
     if (![NSThread isMainThread]) return;
     if (self.hosting && self.server && rt_lan_server_done(self.server)) {
+        BOOL started = NO;
         if (self.waitingForClient) {
             self.waitingForClient = NO;
             [self startHostedMap];
+            started = YES;
         }
         [self closeTransferServerAfterDelivery];
         [self updateHostSummary];
+        if (started && self.panelOpen && !atomic_load(&_joining)) [self hidePanel];
     }
     self.frame = self.superview ? self.superview.bounds : self.frame;
     BOOL enabled = lan_ui_enabled() != 0;
@@ -560,7 +563,7 @@ static NSString *size_text(uint64_t bytes) {
             ? [NSString stringWithFormat:@"%s", src]
             : [NSString stringWithFormat:@"%s · %@ · %s", src, size_text(m->size),
                m->pack[0] ? m->pack : "local"];
-        NSString *title = [NSString stringWithFormat:@"%@  %@\n    %@", on ? @"☑" : @"☐", display, detail];
+        NSString *title = [NSString stringWithFormat:@"%@\n    %@", display, detail];
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         [b setTitle:title forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -568,8 +571,10 @@ static NSString *size_text(uint64_t bytes) {
         b.titleLabel.numberOfLines = 2;
         b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
         b.contentEdgeInsets = UIEdgeInsetsMake(5, 8, 5, 8);
-        b.backgroundColor = on ? [UIColor colorWithWhite:1 alpha:0.18] : [UIColor colorWithWhite:1 alpha:0.05];
+        b.backgroundColor = on ? [UIColor colorWithRed:0.05 green:0.38 blue:0.85 alpha:1.0]
+                              : [UIColor colorWithWhite:1 alpha:0.05];
         b.layer.cornerRadius = 6;
+        b.accessibilityTraits = UIAccessibilityTraitButton | (on ? UIAccessibilityTraitSelected : 0);
         b.tag = (NSInteger)i;
         [b addTarget:self action:@selector(hostRowTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self.hostEntriesStack addArrangedSubview:b];
@@ -794,7 +799,8 @@ static NSString *size_text(uint64_t bytes) {
         mapDisplay, self.hostLocalIP, self.httpPort, self.manifest.file_count,
         size_text(self.manifest.total_bytes)];
     [self updateHostSummary];
-    [self hidePanel];
+    // Keep the Host panel open while waiting for the joining device to
+    // download the map; tick hides it once the map starts.
 }
 
 - (void)startHostedMap {
