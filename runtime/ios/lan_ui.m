@@ -1,6 +1,7 @@
-// iPad LAN co-op client: finds a Mac host with Bonjour (_p2coop._tcp),
-// compares the manifest and downloads only missing or changed files into the
-// user overlay, then queues `connect <host>`.
+// iPad LAN co-op UI: Host tab starts built-in co-op levels or serves saved
+// Workshop maps over HTTP with Bonjour (_p2coop._tcp); Join tab discovers
+// nearby hosts, downloads missing/changed files into the user overlay, saves
+// them as reusable Workshop maps and queues `connect <host>`.
 #import <UIKit/UIKit.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
@@ -22,6 +23,8 @@
 #include "lan_ui.h"
 
 extern const char *rt_user_root(void);
+extern unsigned rt_guest_suspend(void);
+extern void rt_guest_resume(unsigned saved);
 int rt_ios_game_ui_visible(void);
 int rt_ios_app_state(void);
 
@@ -90,6 +93,7 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, strong) UIStackView *contentStack;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UIStackView *hostStack;
+@property (nonatomic, strong) UISegmentedControl *hostMapTabs;
 @property (nonatomic, strong) UIScrollView *hostListScroll;
 @property (nonatomic, strong) UIStackView *hostEntriesStack;
 @property (nonatomic, strong) UILabel *hostSummaryLabel;
@@ -102,6 +106,13 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, strong) UIStackView *joinActions;
 @property (nonatomic, strong) NSNetService *hostService;
 @property (nonatomic, copy) NSString *hostLocalIP;
+@property (nonatomic) rt_lan_server *server;
+@property (nonatomic) rt_lan_manifest manifest;
+@property (nonatomic) BOOL manifestValid;
+@property (nonatomic) BOOL waitingForClient;
+@property (nonatomic, copy) NSString *pendingMapName;
+@property (nonatomic, copy) NSString *pendingMapDisplay;
+@property (nonatomic) int httpPort;
 @property (nonatomic) BOOL hosting;
 @property (nonatomic) BOOL panelShowsHost;
 @property (nonatomic, strong) UIStackView *entriesStack;
@@ -126,6 +137,7 @@ static NSString *size_text(uint64_t bytes) {
         self.backgroundColor = UIColor.clearColor;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         memset(&_library, 0, sizeof(_library));
+        rt_lan_manifest_init(&_manifest);
         self.entries = [NSMutableArray array];
         self.services = [NSMutableDictionary dictionary];
         self.hostChecked = [NSMutableArray array];
@@ -153,7 +165,15 @@ static NSString *size_text(uint64_t bytes) {
     if (self.hostService) {
         [self.hostService stop];
         [self.hostService removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        self.hostService.delegate = nil;
     }
+    if (self.server) {
+        unsigned saved = rt_guest_suspend();
+        rt_lan_server_stop(self.server);
+        rt_guest_resume(saved);
+        self.server = NULL;
+    }
+    rt_lan_manifest_free(&_manifest);
     rt_lan_library_free(&_library);
 }
 
@@ -302,10 +322,12 @@ static NSString *size_text(uint64_t bytes) {
     top.axis = UILayoutConstraintAxisHorizontal;
     top.alignment = UIStackViewAlignmentCenter;
     top.spacing = 8;
-    UILabel *title = [self label:@"Built-in co-op maps" size:13 bold:YES color:nil];
+    self.hostMapTabs = [[UISegmentedControl alloc] initWithItems:@[@"Built-in maps", @"Workshop maps"]];
+    self.hostMapTabs.selectedSegmentIndex = 0;
+    [self.hostMapTabs addTarget:self action:@selector(hostMapTabChanged:) forControlEvents:UIControlEventValueChanged];
     UIButton *refresh = [self button:@"Refresh" action:@selector(hostRefreshTapped:)];
     refresh.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [top addArrangedSubview:title];
+    [top addArrangedSubview:self.hostMapTabs];
     [top addArrangedSubview:[UIView new]];
     [top addArrangedSubview:refresh];
     [host addArrangedSubview:top];
@@ -330,7 +352,7 @@ static NSString *size_text(uint64_t bytes) {
     [host addArrangedSubview:self.hostListScroll];
     [self.hostListScroll.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
 
-    self.hostSummaryLabel = [self label:@"Offered: 0 built-in maps" size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
+    self.hostSummaryLabel = [self label:@"Offered: 0 maps, 0.0 MB" size:12 bold:NO color:[UIColor colorWithWhite:0.8 alpha:1]];
     [host addArrangedSubview:self.hostSummaryLabel];
 
     UIStackView *buttons = [UIStackView new];
@@ -371,11 +393,21 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)tick {
     if (![NSThread isMainThread]) return;
+    if (self.hosting && self.server && rt_lan_server_done(self.server)) {
+        if (self.waitingForClient) {
+            self.waitingForClient = NO;
+            [self startHostedMap];
+        }
+        [self closeTransferServerAfterDelivery];
+        [self updateHostSummary];
+    }
     self.frame = self.superview ? self.superview.bounds : self.frame;
     BOOL enabled = lan_ui_enabled() != 0;
-    if (!enabled && self.panelOpen && !atomic_load(&_joining)) [self hidePanel];
+    // Keep the panel reachable while hosting even if the Settings switch is
+    // turned off so Stop hosting is never lost.
+    if (!enabled && !self.hosting && self.panelOpen && !atomic_load(&_joining)) [self hidePanel];
     BOOL ui = enabled && rt_ios_game_ui_visible() != 0 && !rt_ios_app_state();
-    self.overlayButton.hidden = !ui || self.panelOpen;
+    self.overlayButton.hidden = (!ui && !self.hosting) || self.panelOpen;
     self.hidden = !self.panelOpen && self.overlayButton.hidden;
 }
 
@@ -454,6 +486,15 @@ static NSString *size_text(uint64_t bytes) {
     return [NSString stringWithFormat:@"%s/%s", user, game->profile->mod];
 }
 
+- (BOOL)hostBuiltinTab {
+    return self.hostMapTabs.selectedSegmentIndex == 0;
+}
+
+- (void)hostMapTabChanged:(id)sender {
+    (void)sender;
+    [self hostRefreshTapped:nil];
+}
+
 - (void)hostRefreshTapped:(id)sender {
     (void)sender;
     self.hostChecked = [NSMutableArray array];
@@ -462,20 +503,23 @@ static NSString *size_text(uint64_t bytes) {
     NSString *modRoot = [self hostModRoot];
     if (modRoot.length)
         [[NSFileManager defaultManager] createDirectoryAtPath:modRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL builtinTab = [self hostBuiltinTab];
     rt_lan_scan_options opt = {
         .mod_root = modRoot.UTF8String,
         .workshop_root = NULL,
         .show_all = 0,
-        .include_builtin = 1,
-        .builtin_only = 1,
+        .include_builtin = builtinTab ? 1 : 0,
+        .builtin_only = builtinTab ? 1 : 0,
     };
     rt_lan_library next;
     memset(&next, 0, sizeof(next));
     char err[256] = "";
+    unsigned saved = rt_guest_suspend();
     int rc = modRoot.length ? rt_lan_library_scan(&next, &opt, err, sizeof(err)) : -1;
+    rt_guest_resume(saved);
     if (rc < 0) {
         if (!err[0]) snprintf(err, sizeof(err), "user storage unavailable");
-        fprintf(stderr, "[lan] built-in map scan failed: %s\n", err);
+        fprintf(stderr, "[lan] map scan failed: %s\n", err);
         self.hostStatusLabel.text = [NSString stringWithFormat:@"Map scan failed: %s", err];
         [self rebuildHostEntries];
         [self updateHostSummary];
@@ -484,6 +528,7 @@ static NSString *size_text(uint64_t bytes) {
     rt_lan_library_free(&_library);
     _library = next;
     for (size_t i = 0; i < _library.count; ++i) [self.hostChecked addObject:@(0)];
+    if (!self.hosting) self.hostStatusLabel.text = @"Not hosting.";
     [self rebuildHostEntries];
     [self updateHostSummary];
 }
@@ -494,7 +539,9 @@ static NSString *size_text(uint64_t bytes) {
         [v removeFromSuperview];
     }
     if (!_library.count) {
-        UILabel *l = [self label:@"No built-in co-op maps found." size:13 bold:NO color:[UIColor colorWithWhite:0.7 alpha:1]];
+        NSString *msg = [self hostBuiltinTab] ? @"No built-in co-op maps found."
+            : @"No Workshop maps found.\nJoin a LAN host once to save a map here.";
+        UILabel *l = [self label:msg size:13 bold:NO color:[UIColor colorWithWhite:0.7 alpha:1]];
         l.textAlignment = NSTextAlignmentCenter;
         [self.hostEntriesStack addArrangedSubview:l];
         return;
@@ -503,10 +550,17 @@ static NSString *size_text(uint64_t bytes) {
         const rt_lan_map *m = &_library.maps[i];
         BOOL on = i < self.hostChecked.count && self.hostChecked[i].boolValue;
         NSString *display = m->title[0] ? [NSString stringWithUTF8String:m->title] : [NSString stringWithUTF8String:m->name];
-        NSString *pack = m->pack[0] ? [NSString stringWithFormat:@"%@", [NSString stringWithUTF8String:m->pack]] : @"";
-        NSString *title = pack.length
-            ? [NSString stringWithFormat:@"%@  %@\n    %@", on ? @"☑" : @"☐", display, pack]
-            : [NSString stringWithFormat:@"%@  %@", on ? @"☑" : @"☐", display];
+        const char *src = m->source == RT_LAN_MAP_BUILTIN ? "built-in" :
+                          m->source == RT_LAN_MAP_WORKSHOP_CACHE ? "Workshop cache" :
+                          m->source == RT_LAN_MAP_STEAM_WORKSHOP ? "Workshop" : "local";
+        if (m->source == RT_LAN_MAP_LOCAL &&
+            ((m->pack[0] && strcmp(m->pack, "local")) || m->workshop_id[0]))
+            src = "Workshop";
+        NSString *detail = m->source == RT_LAN_MAP_BUILTIN
+            ? [NSString stringWithFormat:@"%s", src]
+            : [NSString stringWithFormat:@"%s · %@ · %s", src, size_text(m->size),
+               m->pack[0] ? m->pack : "local"];
+        NSString *title = [NSString stringWithFormat:@"%@  %@\n    %@", on ? @"☑" : @"☐", display, detail];
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         [b setTitle:title forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -533,9 +587,15 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)updateHostSummary {
     size_t selected = 0;
-    for (size_t i = 0; i < self.hostChecked.count; ++i)
-        if (self.hostChecked[i].boolValue) ++selected;
-    self.hostSummaryLabel.text = [NSString stringWithFormat:@"Offered: %zu built-in map%s", selected, selected == 1 ? "" : "s"];
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < _library.count && i < self.hostChecked.count; ++i) {
+        if (self.hostChecked[i].boolValue) {
+            ++selected;
+            bytes += _library.maps[i].size;
+        }
+    }
+    self.hostSummaryLabel.text = [NSString stringWithFormat:@"Offered: %zu maps, %@",
+                                   selected, size_text(bytes)];
     BOOL canHost = selected > 0 && !self.hosting;
     self.hostButton.enabled = canHost;
     self.hostButton.hidden = self.hosting;
@@ -550,31 +610,62 @@ static NSString *size_text(uint64_t bytes) {
         if (self.hostChecked[i].boolValue) { idx = (NSInteger)i; break; }
     }
     if (idx < 0 || (size_t)idx >= _library.count) {
-        self.hostStatusLabel.text = @"Tick at least one built-in co-op level first.";
+        self.hostStatusLabel.text = [self hostBuiltinTab]
+            ? @"Tick at least one built-in co-op level first."
+            : @"Tick at least one Workshop map first.";
         return;
     }
-    const rt_lan_map *m = &_library.maps[idx];
-    NSString *mapName = [NSString stringWithUTF8String:m->name];
-    NSString *mapDisplay = m->title[0] ? [NSString stringWithUTF8String:m->title] : mapName;
     if (!rt_ios_game_ui_visible()) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Start hosting?"
             message:@"This will leave your current game and start the selected co-op level."
             preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        NSString *mapNameCopy = mapName;
-        NSString *mapDisplayCopy = mapDisplay;
         __weak P2LanOverlayView *weakSelf = self;
         [alert addAction:[UIAlertAction actionWithTitle:@"Start hosting" style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *a) { (void)a; [weakSelf beginHostingMap:mapNameCopy display:mapDisplayCopy]; }]];
+            handler:^(UIAlertAction *a) { (void)a; [weakSelf beginHostingSelected]; }]];
         UIViewController *vc = self.window.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
         [vc presentViewController:alert animated:YES completion:nil];
         return;
     }
-    [self beginHostingMap:mapName display:mapDisplay];
+    [self beginHostingSelected];
 }
 
-- (void)beginHostingMap:(NSString *)mapName display:(NSString *)mapDisplay {
+- (void)beginHostingSelected {
+    if (self.hosting) return;
+    NSUInteger first = NSNotFound;
+    size_t count = 0;
+    for (NSUInteger i = 0; i < self.hostChecked.count && i < _library.count; ++i) {
+        if (self.hostChecked[i].boolValue) {
+            if (first == NSNotFound) first = i;
+            ++count;
+        }
+    }
+    if (first == NSNotFound) return;
+    if (_library.maps[first].source == RT_LAN_MAP_BUILTIN) {
+        const rt_lan_map *m = &_library.maps[first];
+        NSString *mapName = [NSString stringWithUTF8String:m->name];
+        NSString *mapDisplay = m->title[0] ? [NSString stringWithUTF8String:m->title] : mapName;
+        [self beginHostingBuiltinMap:mapName display:mapDisplay];
+        return;
+    }
+    [self beginHostingWorkshopMapsWithCount:count];
+}
+
+- (void)queueHostMapCommands:(NSString *)mapName {
+    // Portal 2 chooses co-op from the mp_coop_ prefix; force *mp as well and
+    // keep the listen server waiting for the second player.
+    rt_console_queue_command("sv_allowdownload", "0");
+    rt_console_queue_command("sv_lan", "1");
+    rt_console_queue_command("sv_cheats", "1");
+    rt_console_queue_command("mp_wait_for_other_player_notconnecting_timeout", "600");
+    rt_console_queue_command("mp_wait_for_other_player_timeout", "600");
+    char mapArg[512];
+    snprintf(mapArg, sizeof(mapArg), "%s *mp", mapName.UTF8String);
+    rt_console_queue_command("map", mapArg);
+}
+
+- (void)beginHostingBuiltinMap:(NSString *)mapName display:(NSString *)mapDisplay {
     if (self.hosting || !mapName.length) return;
     char ip[64] = "0.0.0.0";
     rt_lan_local_ip(ip, sizeof(ip));
@@ -600,28 +691,141 @@ static NSString *size_text(uint64_t bytes) {
     [service publish];
     self.hostService = service;
     self.hosting = YES;
+    self.httpPort = 0;
     fprintf(stderr, "[lan] hosting built-in co-op map %s as %s (%s, UDP %d)\n",
             mapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
     self.hostStatusLabel.text = [NSString stringWithFormat:
         @"Hosting %@ on %@ (LAN UDP %d).\nBuilt-in co-op level: no HTTP server or file transfer is needed. The other device joins via LAN Co-op > Join. Tap Stop hosting to end the session.",
         mapDisplay, self.hostLocalIP, RT_LAN_UDP_PORT_DEFAULT];
     [self updateHostSummary];
-    // Portal 2 chooses co-op from the mp_coop_ prefix; force *mp as well and
-    // keep the listen server waiting for the second player.
-    rt_console_queue_command("sv_allowdownload", "0");
-    rt_console_queue_command("sv_lan", "1");
-    rt_console_queue_command("sv_cheats", "1");
-    rt_console_queue_command("mp_wait_for_other_player_notconnecting_timeout", "600");
-    rt_console_queue_command("mp_wait_for_other_player_timeout", "600");
-    char mapArg[512];
-    snprintf(mapArg, sizeof(mapArg), "%s *mp", mapName.UTF8String);
-    rt_console_queue_command("map", mapArg);
+    [self queueHostMapCommands:mapName];
     [self hidePanel];
+}
+
+- (void)beginHostingWorkshopMapsWithCount:(size_t)count {
+    if (self.hosting || !count) return;
+    rt_lan_map *selected = calloc(count, sizeof(*selected));
+    if (!selected) return;
+    size_t at = 0;
+    for (size_t i = 0; i < _library.count && i < self.hostChecked.count; ++i)
+        if (self.hostChecked[i].boolValue && at < count) selected[at++] = _library.maps[i];
+    count = at;
+    if (!count) { free(selected); return; }
+    NSString *mapName = [NSString stringWithUTF8String:selected[0].name];
+    NSString *mapDisplay = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
+    NSString *modRoot = [self hostModRoot];
+    NSString *hostName = UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad";
+    rt_lan_limits limits;
+    rt_lan_default_limits(&limits);
+    rt_lan_manifest manifest;
+    rt_lan_manifest_init(&manifest);
+    char err[256] = "";
+    char mapArg[128];
+    snprintf(mapArg, sizeof(mapArg), "%s", mapDisplay.UTF8String);
+
+    // Hash/build manifest, stage cache maps into the overlay and start the
+    // HTTP server off the guest lock: hashing a Workshop map can take time.
+    unsigned saved = rt_guest_suspend();
+    int rc = rt_lan_library_build_manifest(&_library, selected, count, hostName.UTF8String,
+                                           "hosting", mapArg, RT_LAN_UDP_PORT_DEFAULT,
+                                           &limits, &manifest, err, sizeof(err));
+    if (rc == 0)
+        rc = rt_lan_library_stage_manifest(modRoot.UTF8String, &manifest, err, sizeof(err));
+    rt_lan_server *server = NULL;
+    if (rc == 0) {
+        if (rt_lan_server_start(&server, NULL, RT_LAN_HTTP_PORT_DEFAULT, modRoot.UTF8String,
+                                &limits, err, sizeof(err)) < 0) {
+            server = NULL;
+            if (rt_lan_server_start(&server, NULL, 0, modRoot.UTF8String,
+                                    &limits, err, sizeof(err)) < 0)
+                server = NULL;
+        }
+    }
+    if (server && rt_lan_server_set_manifest(server, &manifest, err, sizeof(err)) < 0) {
+        rt_lan_server_stop(server);
+        server = NULL;
+    }
+    rt_guest_resume(saved);
+    free(selected);
+    if (rc < 0 || !server) {
+        rt_lan_manifest_free(&manifest);
+        NSLog(@"[lan] cannot host Workshop map: %s", err);
+        self.hostStatusLabel.text = [NSString stringWithFormat:@"Cannot host map: %s", err];
+        [self updateHostSummary];
+        return;
+    }
+    self.server = server;
+    self.httpPort = rt_lan_server_port(server);
+    rt_lan_manifest_free(&_manifest);
+    self.manifest = manifest;
+    self.manifestValid = YES;
+
+    char ip[64] = "0.0.0.0";
+    rt_lan_local_ip(ip, sizeof(ip));
+    self.hostLocalIP = [NSString stringWithUTF8String:ip];
+    const rt_ios_game *game = rt_ios_current_game();
+    const rt_game_profile *profile = game->profile;
+    NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", hostName];
+    NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:self.httpPort];
+    NSDictionary *txt = @{
+        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
+        @"game": [[NSString stringWithUTF8String:profile->name] dataUsingEncoding:NSUTF8StringEncoding],
+        @"mod": [[NSString stringWithUTF8String:profile->mod] dataUsingEncoding:NSUTF8StringEncoding],
+        @"state": [@"waiting" dataUsingEncoding:NSUTF8StringEncoding],
+        @"map": [mapDisplay dataUsingEncoding:NSUTF8StringEncoding],
+        @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
+        @"ip": [self.hostLocalIP dataUsingEncoding:NSUTF8StringEncoding],
+    };
+    NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
+    if (txtData) [service setTXTRecordData:txtData];
+    service.delegate = self;
+    [service scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    [service publish];
+    self.hostService = service;
+    self.hosting = YES;
+    self.waitingForClient = YES;
+    self.pendingMapName = mapName;
+    self.pendingMapDisplay = mapDisplay;
+    fprintf(stderr, "[lan] hosting Workshop map %s as %s (%s:%d, HTTP %d)\n",
+            mapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String,
+            RT_LAN_UDP_PORT_DEFAULT, self.httpPort);
+    self.hostStatusLabel.text = [NSString stringWithFormat:
+        @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device; the level then starts and the HTTP server closes.",
+        mapDisplay, self.hostLocalIP, self.httpPort, self.manifest.file_count,
+        size_text(self.manifest.total_bytes)];
+    [self updateHostSummary];
+    [self hidePanel];
+}
+
+- (void)startHostedMap {
+    if (!self.hosting || !self.pendingMapName.length) return;
+    [self queueHostMapCommands:self.pendingMapName];
 }
 
 - (void)stopHostTapped:(id)sender {
     (void)sender;
     [self stopHosting];
+}
+
+- (void)closeTransferServerAfterDelivery {
+    if (self.hostService) {
+        [self.hostService stop];
+        [self.hostService removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        self.hostService.delegate = nil;
+        self.hostService = nil;
+    }
+    if (self.server) {
+        unsigned saved = rt_guest_suspend();
+        rt_lan_server_stop(self.server);
+        rt_guest_resume(saved);
+        self.server = NULL;
+    }
+    if (self.hosting && self.pendingMapDisplay.length)
+        self.hostStatusLabel.text = [NSString stringWithFormat:
+            @"Client is ready — HTTP server closed. Starting %@ (LAN UDP %d).\nStop hosting to end the session.",
+            self.pendingMapDisplay, RT_LAN_UDP_PORT_DEFAULT];
+    else
+        self.hostStatusLabel.text = @"Map delivered — HTTP server closed. Game still hosted on LAN.";
 }
 
 - (void)stopHosting {
@@ -631,8 +835,22 @@ static NSString *size_text(uint64_t bytes) {
         self.hostService.delegate = nil;
         self.hostService = nil;
     }
+    if (self.server) {
+        unsigned saved = rt_guest_suspend();
+        rt_lan_server_stop(self.server);
+        rt_guest_resume(saved);
+        self.server = NULL;
+    }
+    if (self.manifestValid) {
+        rt_lan_manifest_free(&_manifest);
+        self.manifestValid = NO;
+    }
     if (self.hosting) rt_console_queue_command("sv_lan", "0");
     self.hosting = NO;
+    self.waitingForClient = NO;
+    self.pendingMapName = nil;
+    self.pendingMapDisplay = nil;
+    self.httpPort = 0;
     self.hostStatusLabel.text = @"Not hosting.";
     [self updateHostSummary];
 }
@@ -705,8 +923,8 @@ static int address_score(uint32_t ip) {
 
 - (void)netServiceDidPublish:(NSNetService *)sender {
     if (sender == self.hostService)
-        fprintf(stderr, "[lan] Bonjour published built-in host: %s (%s, UDP %d)\n",
-                sender.name.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
+        fprintf(stderr, "[lan] Bonjour published host: %s (%s, HTTP %d, UDP %d)\n",
+                sender.name.UTF8String, self.hostLocalIP.UTF8String, self.httpPort, RT_LAN_UDP_PORT_DEFAULT);
 }
 - (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)errorDict {
     fprintf(stderr, "[lan] Bonjour publish failed: %s\n", errorDict.description.UTF8String);

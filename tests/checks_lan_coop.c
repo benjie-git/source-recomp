@@ -110,6 +110,23 @@ RT_CHECK(lan_sha256_and_manifest) {
     assert(!strcmp(parsed.files[0].path, "maps/mp_coop_test.bsp") && parsed.files[0].size == strlen(data));
     assert(!strcmp(parsed.files[0].sha256, m.files[0].sha256));
     rt_lan_manifest_free(&parsed);
+
+    // Optional map metadata survives the JSON round trip (used to remember
+    // downloaded Workshop maps for later hosting).
+    snprintf(m.map_name, sizeof(m.map_name), "mp_coop_test");
+    snprintf(m.map_title, sizeof(m.map_title), "Workshop Test Title");
+    snprintf(m.map_pack, sizeof(m.map_pack), "1234567890");
+    snprintf(m.workshop_id, sizeof(m.workshop_id), "1234567890");
+    m.map_builtin = 0;
+    free(json);
+    json = NULL;
+    json_len = 0;
+    assert(rt_lan_manifest_serialize(&m, &json, &json_len) == 0);
+    assert(rt_lan_manifest_parse(json, json_len, &parsed, &limits, err, sizeof(err)) == 0);
+    assert(!strcmp(parsed.map_name, "mp_coop_test") && !strcmp(parsed.map_title, "Workshop Test Title"));
+    assert(!strcmp(parsed.map_pack, "1234567890") && !strcmp(parsed.workshop_id, "1234567890"));
+    assert(parsed.map_builtin == 0);
+    rt_lan_manifest_free(&parsed);
     // Field order is irrelevant: files may precede total_bytes.
     const char *files_first =
         "{\"v\":1,\"game\":\"portal2\",\"mod\":\"portal2\",\"host\":\"h\",\"state\":\"hosting\",\"map\":\"m\","
@@ -284,6 +301,10 @@ RT_CHECK(lan_server_client_roundtrip) {
     snprintf(m.host, sizeof(m.host), "Test Mac");
     snprintf(m.state, sizeof(m.state), "hosting");
     snprintf(m.map, sizeof(m.map), "mp_coop_lan");
+    snprintf(m.map_name, sizeof(m.map_name), "mp_coop_lan");
+    snprintf(m.map_title, sizeof(m.map_title), "LAN Workshop Test");
+    snprintf(m.map_pack, sizeof(m.map_pack), "292066663");
+    snprintf(m.workshop_id, sizeof(m.workshop_id), "292066663");
     m.udp_port = 27015;
     char err[256] = "";
     assert(rt_lan_manifest_add_file(&m, "maps/mp_coop_lan.bsp", p1, &limits, err, sizeof(err)) == 0);
@@ -301,6 +322,8 @@ RT_CHECK(lan_server_client_roundtrip) {
     assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, NULL, err, sizeof(err)) == 0);
     assert(info.file_count == 3 && info.total_bytes == m.total_bytes);
     assert(!strcmp(info.host, "Test Mac") && !strcmp(info.map, "mp_coop_lan"));
+    assert(!strcmp(info.map_name, "mp_coop_lan") && !strcmp(info.map_title, "LAN Workshop Test"));
+    assert(!strcmp(info.workshop_id, "292066663") && !strcmp(info.map_pack, "292066663"));
     rt_lan_manifest_free(&info);
 
     // Wrong game / mod rejected.
@@ -330,6 +353,18 @@ RT_CHECK(lan_server_client_roundtrip) {
     snprintf(d3, sizeof(d3), "%s/materials/test/a b#1.vmt", dst);
     char hash[65];
     assert(rt_lan_sha256_file(d1, hash, NULL, NULL, 0) == 0 && !strcmp(hash, m.files[0].sha256));
+    // Download metadata sidecars remember the map as a Workshop map.
+    char sidecar[1200], sbuf[128] = "";
+    snprintf(sidecar, sizeof(sidecar), "%s/lan_packs/mp_coop_lan.pack", dst);
+    FILE *sf = fopen(sidecar, "rb");
+    assert(sf && fgets(sbuf, sizeof(sbuf), sf) && !strcmp(sbuf, "292066663\n"));
+    fclose(sf);
+    snprintf(sidecar, sizeof(sidecar), "%s/lan_titles/mp_coop_lan.title", dst);
+    sf = fopen(sidecar, "rb");
+    assert(sf && fgets(sbuf, sizeof(sbuf), sf) && !strcmp(sbuf, "LAN Workshop Test\n"));
+    fclose(sf);
+    snprintf(sidecar, sizeof(sidecar), "%s/lan_coop/mp_coop_lan.coop", dst);
+    assert(access(sidecar, F_OK) == 0);
     char buf[64] = "";
     FILE *f = fopen(d2, "rb");
     assert(f && fread(buf, 1, sizeof(buf) - 1, f) == strlen(vmt));

@@ -288,6 +288,11 @@ int rt_lan_manifest_serialize(const rt_lan_manifest *m, char **out, size_t *out_
     sb_json_string(&b, m->state);
     sb_str(&b, ",\"map\":");
     sb_json_string(&b, m->map);
+    if (m->map_name[0]) { sb_str(&b, ",\"map_name\":"); sb_json_string(&b, m->map_name); }
+    if (m->map_title[0]) { sb_str(&b, ",\"map_title\":"); sb_json_string(&b, m->map_title); }
+    if (m->map_pack[0]) { sb_str(&b, ",\"map_pack\":"); sb_json_string(&b, m->map_pack); }
+    if (m->workshop_id[0]) { sb_str(&b, ",\"workshop_id\":"); sb_json_string(&b, m->workshop_id); }
+    if (m->map_builtin) sb_fmt(&b, ",\"map_builtin\":%d", m->map_builtin ? 1 : 0);
     sb_fmt(&b, ",\"udp_port\":%d,\"total_bytes\":%llu,\"files\":[",
            m->udp_port, (unsigned long long)m->total_bytes);
     uint64_t total = 0;
@@ -454,7 +459,9 @@ static int valid_sha256(const char *s) {
 
 static int jp_manifest_object(JsonParser *p, rt_lan_manifest *out, const rt_lan_limits *limits) {
     enum { F_V = 1, F_GAME = 2, F_MOD = 4, F_HOST = 8, F_STATE = 16, F_MAP = 32,
-           F_UDP = 64, F_TOTAL = 128, F_FILES = 256, F_ALL = 511 };
+           F_UDP = 64, F_TOTAL = 128, F_FILES = 256, F_ALL = 511,
+           F_MAP_NAME = 512, F_MAP_TITLE = 1024, F_MAP_PACK = 2048, F_WORKSHOP = 4096,
+           F_MAP_BUILTIN = 8192 };
     unsigned seen = 0;
     uint64_t files_sum = 0;
     int have_files = 0;
@@ -497,6 +504,29 @@ static int jp_manifest_object(JsonParser *p, rt_lan_manifest *out, const rt_lan_
             if (seen & F_MAP) { jp_err(p, "duplicate map"); return -1; }
             seen |= F_MAP;
             if (jp_string(p, out->map, sizeof(out->map)) < 0) return -1;
+        } else if (!strcmp(key, "map_name")) {
+            if (seen & F_MAP_NAME) { jp_err(p, "duplicate map_name"); return -1; }
+            seen |= F_MAP_NAME;
+            if (jp_string(p, out->map_name, sizeof(out->map_name)) < 0) return -1;
+        } else if (!strcmp(key, "map_title")) {
+            if (seen & F_MAP_TITLE) { jp_err(p, "duplicate map_title"); return -1; }
+            seen |= F_MAP_TITLE;
+            if (jp_string(p, out->map_title, sizeof(out->map_title)) < 0) return -1;
+        } else if (!strcmp(key, "map_pack")) {
+            if (seen & F_MAP_PACK) { jp_err(p, "duplicate map_pack"); return -1; }
+            seen |= F_MAP_PACK;
+            if (jp_string(p, out->map_pack, sizeof(out->map_pack)) < 0) return -1;
+        } else if (!strcmp(key, "workshop_id")) {
+            if (seen & F_WORKSHOP) { jp_err(p, "duplicate workshop_id"); return -1; }
+            seen |= F_WORKSHOP;
+            if (jp_string(p, out->workshop_id, sizeof(out->workshop_id)) < 0) return -1;
+        } else if (!strcmp(key, "map_builtin")) {
+            if (seen & F_MAP_BUILTIN) { jp_err(p, "duplicate map_builtin"); return -1; }
+            seen |= F_MAP_BUILTIN;
+            uint64_t flag;
+            if (jp_u64(p, &flag) < 0) return -1;
+            if (flag > 1) { jp_err(p, "invalid map_builtin"); return -1; }
+            out->map_builtin = (int)flag;
         } else if (!strcmp(key, "udp_port")) {
             if (seen & F_UDP) { jp_err(p, "duplicate udp_port"); return -1; }
             seen |= F_UDP;
@@ -587,7 +617,7 @@ static int jp_manifest_object(JsonParser *p, rt_lan_manifest *out, const rt_lan_
         if (jp_char(p, '}') < 0) return -1;
         break;
     }
-    if (seen != F_ALL) { jp_err(p, "missing required field"); return -1; }
+    if ((seen & F_ALL) != F_ALL) { jp_err(p, "missing required field"); return -1; }
     if (have_files && out->total_bytes != files_sum) {
         jp_err(p, "total_bytes does not match files"); return -1;
     }
@@ -1480,6 +1510,68 @@ static int write_all_fd(int fd, const void *data, size_t len) {
     return 0;
 }
 
+static int write_sidecar_text(const char *root, const char *dir, const char *name,
+                              const char *suffix, const char *value, char *err, size_t errsize) {
+    char d[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
+    if (snprintf(d, sizeof(d), "%s/%s", root, dir) >= (int)sizeof(d) ||
+        snprintf(path, sizeof(path), "%s/%s%s", d, name, suffix) >= (int)sizeof(path) ||
+        snprintf(tmp, sizeof(tmp), "%s.lanpart.%ld", path, (long)getpid()) >= (int)sizeof(tmp)) {
+        set_err(err, errsize, "metadata path too long");
+        return -1;
+    }
+    if (mkdir_p_abs(d, err, errsize) < 0) return -1;
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { set_err(err, errsize, "cannot write %s: %s", path, strerror(errno)); return -1; }
+    int ok = fprintf(f, "%s\n", value) > 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        set_err(err, errsize, "cannot write metadata %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+static int write_download_metadata(const char *root, const rt_lan_manifest *m,
+                                   char *err, size_t errsize) {
+    (void)err; (void)errsize;
+    if (!root || !m) return -1;
+    size_t bsp_count = 0;
+    for (size_t i = 0; i < m->file_count; ++i) {
+        const char *path = m->files[i].path;
+        size_t n = strlen(path);
+        if (n > 4 && !strcasecmp(path + n - 4, ".bsp")) ++bsp_count;
+    }
+    for (size_t i = 0; i < m->file_count; ++i) {
+        const char *path = m->files[i].path;
+        size_t n = strlen(path);
+        if (n <= 4 || strcasecmp(path + n - 4, ".bsp")) continue;
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        size_t stem_len = n - (size_t)(base - path) - 4;
+        if (!stem_len || stem_len >= 128) continue;
+        char map_name[128];
+        memcpy(map_name, base, stem_len);
+        map_name[stem_len] = 0;
+        if (strchr(map_name, '/') || strchr(map_name, '\\')) continue;
+        int primary = (m->map_name[0] && !strcmp(map_name, m->map_name)) ||
+                      (!m->map_name[0] && bsp_count == 1);
+        char merr[256] = "";
+        if (write_sidecar_text(root, "lan_coop", map_name, ".coop", "1", merr, sizeof(merr)) < 0)
+            fprintf(stderr, "[lan] metadata: %s\n", merr);
+        if (primary) {
+            const char *pack = m->workshop_id[0] ? m->workshop_id : m->map_pack;
+            if (pack && *pack && strcmp(pack, "local") != 0)
+                if (write_sidecar_text(root, "lan_packs", map_name, ".pack", pack, merr, sizeof(merr)) < 0)
+                    fprintf(stderr, "[lan] metadata: %s\n", merr);
+            if (m->map_title[0])
+                if (write_sidecar_text(root, "lan_titles", map_name, ".title", m->map_title, merr, sizeof(merr)) < 0)
+                    fprintf(stderr, "[lan] metadata: %s\n", merr);
+        }
+    }
+    return 0;
+}
+
 int rt_lan_client_sync(const char *host, int port, const char *root, const rt_lan_manifest *manifest,
                        const rt_lan_limits *limits, const rt_lan_client_options *options,
                        char *err, size_t errsize) {
@@ -1693,6 +1785,11 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
     }
     free(skip);
     if (result == 0) {
+        // Remember downloaded maps as Workshop/local maps with their pack and
+        // title so the client can host them later from its own map list.
+        char meta_err[256] = "";
+        if (write_download_metadata(root_real, manifest, meta_err, sizeof(meta_err)) < 0)
+            fprintf(stderr, "[lan] map metadata: %s\n", meta_err);
         // Best-effort notification so the host can close its HTTP server once
         // the client has the full map set.
         HttpClient done;

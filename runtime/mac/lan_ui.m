@@ -847,10 +847,18 @@ static void set_host_error(NSString *title, NSString *message) {
     rt_lan_manifest_init(&manifest);
     snprintf(manifest.game, sizeof(manifest.game), "%s", rt_game_profile_current()->name);
     snprintf(manifest.mod, sizeof(manifest.mod), "%s", rt_game_profile_current()->mod);
+    // Carry any Steam-fetched Workshop display titles into the manifest so
+    // clients without Steam (iOS) can save the map under its Workshop name.
+    for (size_t i = 0; i < count; ++i) {
+        NSString *key = selected[i].workshop_id[0] ? [NSString stringWithUTF8String:selected[i].workshop_id]
+                                                   : [NSString stringWithUTF8String:selected[i].pack];
+        NSString *title = self.workshopTitles[key];
+        if (title.length) snprintf(selected[i].title, sizeof(selected[i].title), "%s", title.UTF8String);
+    }
     char mapName[128] = "";
     snprintf(mapName, sizeof(mapName), "%s", selected[0].name);
     BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
-    const char *manifestMap = builtin && selected[0].title[0] ? selected[0].title : mapName;
+    const char *manifestMap = selected[0].title[0] ? selected[0].title : mapName;
     // Hash/stage files off the guest lock: the game thread may be running while
     // the overlay is open, and hashing or copying large BSPs can take seconds.
     unsigned manifest_saved = rt_guest_suspend();
@@ -1531,6 +1539,9 @@ static int join_cancel_cb(void *ctx) {
         const char *s = m->source == RT_LAN_MAP_LOCAL ? "local" :
                         m->source == RT_LAN_MAP_WORKSHOP_CACHE ? "Workshop cache" :
                         m->source == RT_LAN_MAP_BUILTIN ? "built-in" : "Workshop";
+        if (m->source == RT_LAN_MAP_LOCAL &&
+            ((m->pack[0] && strcmp(m->pack, "local")) || m->workshop_id[0]))
+            s = "Workshop";
         t.stringValue = [NSString stringWithUTF8String:s];
     } else if ([ident isEqualToString:@"size"]) {
         t.stringValue = m->source == RT_LAN_MAP_BUILTIN ? @"—" : format_size(m->size);

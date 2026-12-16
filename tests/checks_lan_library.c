@@ -377,3 +377,41 @@ RT_CHECK(lan_library_builtin_coop) {
     rt_lan_library_free(&lib);
     rm_rf(root);
 }
+
+RT_CHECK(lan_library_downloaded_workshop_map) {
+    char root[1024], mod_root[1200], p[1300];
+    tmp_root(root, sizeof(root));
+    snprintf(mod_root, sizeof(mod_root), "%s/userdata/portal2", root);
+    // A downloaded map may have an arbitrary name and no mp_coop_ prefix;
+    // the sidecars written by rt_lan_client_sync identify it as a co-op
+    // Workshop map, give it a display title and preserve its Workshop id.
+    snprintf(p, sizeof(p), "%s/maps/1498758877.bsp", mod_root);
+    write_file(p, "BSPDATA", 7);
+    snprintf(p, sizeof(p), "%s/lan_coop/1498758877.coop", mod_root); write_file(p, "1\n", 2);
+    snprintf(p, sizeof(p), "%s/lan_packs/1498758877.pack", mod_root); write_file(p, "292066663\n", 10);
+    snprintf(p, sizeof(p), "%s/lan_titles/1498758877.title", mod_root); write_file(p, "This is Teamwork 2\n", 19);
+
+    char err[256] = "";
+    rt_lan_library lib;
+    rt_lan_scan_options opt = { .mod_root = mod_root, .workshop_root = NULL, .show_all = 0 };
+    assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
+    assert(lib.count == 1);
+    const rt_lan_map *m = find_map(&lib, "maps/1498758877.bsp");
+    assert(m && m->source == RT_LAN_MAP_LOCAL && m->co_op);
+    assert(!strcmp(m->title, "This is Teamwork 2"));
+    assert(!strcmp(m->pack, "292066663"));
+    assert(!strcmp(m->workshop_id, "292066663"));
+
+    rt_lan_limits limits;
+    rt_lan_default_limits(&limits);
+    rt_lan_manifest manifest;
+    assert(rt_lan_library_build_manifest(&lib, m, 1, "iPad", "hosting", m->title,
+                                         RT_LAN_UDP_PORT_DEFAULT, &limits, &manifest, err, sizeof(err)) == 0);
+    assert(!strcmp(manifest.map_name, "1498758877"));
+    assert(!strcmp(manifest.map_title, "This is Teamwork 2"));
+    assert(!strcmp(manifest.workshop_id, "292066663"));
+    assert(manifest.map_builtin == 0 && manifest.file_count == 1);
+    rt_lan_manifest_free(&manifest);
+    rt_lan_library_free(&lib);
+    rm_rf(root);
+}

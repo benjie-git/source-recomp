@@ -188,6 +188,28 @@ static void read_pack_sidecar(const char *mod_root, const char *map_name, char *
     fclose(f);
 }
 
+static int read_title_sidecar(const char *mod_root, const char *map_name, char *title, size_t title_size) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/lan_titles/%s.title", mod_root, map_name) >= (int)sizeof(path)) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    int ok = 0;
+    if (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        if (len) { snprintf(title, title_size, "%s", line); ok = 1; }
+    }
+    fclose(f);
+    return ok;
+}
+
+static int has_coop_sidecar(const char *mod_root, const char *map_name) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/lan_coop/%s.coop", mod_root, map_name) >= (int)sizeof(path)) return 0;
+    return access(path, F_OK) == 0;
+}
+
 static int add_map(rt_lan_library *lib, const rt_lan_map *map, char *err, size_t errsize) {
     for (size_t i = 0; i < lib->count; ++i) {
         if (!strcasecmp(lib->maps[i].rel_path, map->rel_path)) {
@@ -235,9 +257,13 @@ static void scan_flat_maps(rt_lan_library *lib, const char *dir, const char *rel
         memset(&tmp, 0, sizeof(tmp));
         map_name_from_file(ent->d_name, tmp.name, sizeof(tmp.name));
         tmp.co_op = is_coop_name(tmp.name);
+        if (!tmp.co_op && source == RT_LAN_MAP_LOCAL)
+            tmp.co_op = has_coop_sidecar(lib->mod_root, tmp.name);
         if (!tmp.co_op) tmp.co_op = bsp_has_class(real, "info_coop_spawn");
         if (!tmp.co_op && !show_all) continue;
         if (name_is_opaque(tmp.name)) bsp_world_title(real, tmp.title, sizeof(tmp.title));
+        if (source == RT_LAN_MAP_LOCAL && tmp.source != RT_LAN_MAP_BUILTIN)
+            read_title_sidecar(lib->mod_root, tmp.name, tmp.title, sizeof(tmp.title));
         char rel[RT_LAN_PATH_MAX];
         if (rel_prefix && *rel_prefix) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
         else snprintf(rel, sizeof(rel), "%s", ent->d_name);
@@ -981,6 +1007,14 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
     snprintf(out->host, sizeof(out->host), "%s", host ? host : "");
     snprintf(out->state, sizeof(out->state), "%s", state && *state ? state : "hosting");
     snprintf(out->map, sizeof(out->map), "%s", map_name ? map_name : "");
+    if (selected_count && selected) {
+        const rt_lan_map *primary = &selected[0];
+        snprintf(out->map_name, sizeof(out->map_name), "%s", primary->name);
+        snprintf(out->map_title, sizeof(out->map_title), "%s", primary->title);
+        snprintf(out->map_pack, sizeof(out->map_pack), "%s", primary->pack);
+        snprintf(out->workshop_id, sizeof(out->workshop_id), "%s", primary->workshop_id);
+        out->map_builtin = primary->source == RT_LAN_MAP_BUILTIN;
+    }
     out->udp_port = udp_port > 0 ? udp_port : RT_LAN_UDP_PORT_DEFAULT;
 
     int local_assets_done = 0;

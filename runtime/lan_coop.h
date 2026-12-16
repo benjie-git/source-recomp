@@ -37,7 +37,14 @@ typedef struct {
     char mod[32];
     char host[128];
     char state[16];               // "idle" or "hosting"
-    char map[128];                // map name when hosting (may be empty when idle)
+    char map[128];                // display map name when hosting (may be empty when idle)
+    // Optional metadata for the primary map (also used by clients to remember
+    // a downloaded map as a Workshop/local map that can be hosted later).
+    char map_name[128];           // engine map name (basename without .bsp)
+    char map_title[256];          // Workshop/display title
+    char map_pack[128];           // Workshop folder/handle or "local"
+    char workshop_id[32];         // Steam Workshop publishedfileid when known
+    int map_builtin;              // 1 for a built-in VPK co-op map
     int udp_port;
     uint64_t total_bytes;
     size_t file_count;

@@ -58,11 +58,16 @@ in the first slot (`runtime/ios/touch_controls.m`).
 Two copies of the game on the same network can play co-op without a Steam lobby.
 Both the Mac and iOS **LAN Co-op** panels have **Host** and **Join** tabs.
 The Host tab's built-in map list comes from the installed VPK files, so both
-sides already have the game data and no files need to be transferred. The Mac
-can also host subscribed Workshop maps; iOS hosting is limited to built-in
-co-op levels (it has no Steam Workshop access) and needs no HTTP server.
+sides already have the game data and no files need to be transferred. Both
+sides can also host Workshop maps; the Mac lists Steam-subscribed Workshop
+maps, while iOS lists Workshop maps that were previously downloaded over LAN
+because it has no Steam Workshop access.
 
-- Choose a built-in level and **Host selected**.
+Whenever a Mac or iOS client downloads a map from a LAN host, it saves the
+map and its pack/title metadata in its own user overlay. It then appears in
+that device's **Workshop maps** tab and can be hosted later to another device.
+
+- Choose a level or Workshop map and **Host selected**.
 - On the other device open **LAN Co-op**, switch to **Join**, pick the nearby
   host and choose **Download & Join** (built-in levels connect without a
   download).
@@ -80,7 +85,7 @@ once for local network access: allow it.
 | Two copies on one Mac | Tested: the partner loads the map and stays connected |
 | Mac hosts, iPhone/iPad joins | Tested, same result |
 | Two Macs | Should work the same way; not tested |
-| iPhone/iPad hosts built-in co-op, Mac joins | Supported by the LAN Co-op panel; not tested |
+| iPhone/iPad hosts built-in or saved Workshop maps, Mac joins | Supported by the LAN Co-op panel; not tested |
 | Steam invites and lobbies | Not tested; some Steam calls used by matchmaking are not bridged yet |
 | Over the internet | Not tested; the host needs `sv_lan 0` and UDP port 27015 open |
 | With a Windows or Linux PC | Not tested |
