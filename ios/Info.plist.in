@@ -17,7 +17,14 @@
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-    <key>UIRequiresFullScreen</key><true/>
+    <!-- No UIRequiresFullScreen: on iPadOS 26+ its compatibility mode puts the
+         scene in a scaled, resizable window (not a full-screen scene), so UIKit
+         refuses pointer lock and the pointer hits window-resize edges. The game
+         follows scene resizes (runtime/ios/scene_ios.m) and launches full screen
+         without the legacy key. -->
+    <!-- Mouse/trackpad: without this key, iOS delivers them as touches and SDL
+         (SDL_InitGCMouse) ignores their motion, buttons and scroll. -->
+    <key>UIApplicationSupportsIndirectInputEvents</key><true/>
     <!-- ProMotion : sans cette clé, un iPhone limite l'app à 60 Hz. -->
     <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>UIStatusBarHidden</key><true/>

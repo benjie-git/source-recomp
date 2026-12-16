@@ -22,7 +22,10 @@ settings and how the port works.
 
 ## Touch controls (Portal 2)
 
-Hidden in menus and when a controller connects (`runtime/ios/touch_layout.c`).
+Hidden in menus and when a controller, hardware keyboard or mouse/trackpad is
+connected (`runtime/ios/touch_layout.c`, `touch_controls.m`); with a keyboard or
+trackpad it stays hidden even when the screen is touched (set On-screen
+controls to Always or Never in Settings to override).
 
 | Where | Button |
 |---|---|
@@ -467,7 +470,24 @@ Two more Duo details:
   `P2_SCREEN_KEYBOARD=1` brings it back). The engine asks for text input and SDL
   then raised the keyboard, which nothing in the touch controls can dismiss: after
   starting the app folded and unfolding it, it covered the bottom half of the game.
-  Hardware keyboards are not affected;
+  A hardware keyboard still types in the console: `runtime/ios/sdl_ios.m` keeps
+  a small `UITextField` first responder (with an empty `inputView`, so no
+  on-screen keyboard) and forwards typed characters as `SDL_TEXTINPUT` plus key
+  events; it also reads `UIPress.key.characters`, so keyboards that do not appear
+  in `GCKeyboard` work too;
+- a mouse or trackpad needs `UIApplicationSupportsIndirectInputEvents` in
+  `Info.plist`, otherwise iOS turns it into touches and SDL ignores its
+  `GCMouse` events. `runtime/ios/sdl_ios.m` wraps `GCMouse` motion to send
+  relative mouse movement during gameplay (menus keep SDL's absolute pointer).
+  During gameplay pointer lock is requested directly on SDL's view controller
+  (SDL only requests it for its `GCMouse` path), so the cursor stays hidden and
+  movement never stops at the screen edge. UIKit only honors pointer lock in a
+  full-screen scene; `UIRequiresFullScreen` was removed because on iPadOS 26+
+  its compatibility mode puts the scene in a scaled, resizable window instead
+  of a full-screen scene (and iPadOS 27 ignores the key anyway). The game
+  follows scene resizes and launches full screen; `touch_controls.m` handles
+  pointer touches through `UIPointerInteraction` for trackpads reported that
+  way; buttons and scroll reach the game in both cases;
 - `apply_layout` always sets the game window to the scene's size (or the top half in
   portrait). UIKit does not always resize it itself: started folded and then
   unfolded, the game stayed in a corner at the outer display's size.
