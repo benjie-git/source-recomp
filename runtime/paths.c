@@ -1,5 +1,7 @@
 #include "posix.h"
+#include "game_profile.h"
 #include <TargetConditionals.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -120,17 +122,36 @@ int rt_paths_install_client_dll_stub(const char *mod) {
     }
     { int n = snprintf(paths[count], sizeof(paths[count]), "%s/bin/client.dll", user_root);
       if (n > 0 && n < (int)sizeof(paths[count])) ++count; }
+    // Only the LAN path calls this, for Portal 2. The Linux engine checks the
+    // Windows client.dll CRC against the server during signon (the file is
+    // never loaded). Create a deterministic placeholder only when missing;
+    // leave any real copy in the user overlay untouched.
+    const rt_game_profile *profile = rt_game_profile_current();
+    if (!profile || !profile->name || strcmp(profile->name, "portal2")) return 0;
+    int changed = 0;
     for (int i = 0; i < count; ++i) {
         char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", paths[i]);
         for (char *p = dir + strlen(user_root) + 1; *p; ++p) if (*p == '/') {
             *p = 0; if (mkdir(dir, 0755) && errno != EEXIST) return -1; *p = '/';
         }
-        FILE *f = fopen(paths[i], "wb");
-        if (!f) return -1;
-        size_t n = fwrite(stub, 1, sizeof(stub) - 1, f);
-        if (fclose(f) || n != sizeof(stub) - 1) return -1;
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (fd < 0) {
+            if (errno == EEXIST || errno == ELOOP) continue;
+            return -1;
+        }
+        const char *p = stub;
+        size_t left = sizeof(stub) - 1;
+        int ok = 1;
+        while (left) {
+            ssize_t n = write(fd, p, left);
+            if (n < 0) { if (errno == EINTR) continue; ok = 0; break; }
+            p += n; left -= (size_t)n;
+        }
+        if (close(fd) != 0) ok = 0;
+        if (!ok) { unlink(paths[i]); return -1; }
+        changed = 1;
     }
-    rt_paths_invalidate();
+    if (changed) rt_paths_invalidate();
     return 0;
 }
 // Le répertoire des marques de suppression n'existe pas dans la vue invitée.

@@ -237,10 +237,14 @@ RT_CHECK(lan_library_scan_and_manifest) {
     rt_lan_server *server = NULL;
     assert(rt_lan_server_start(&server, "127.0.0.1", 0, mod_root, &limits, err, sizeof(err)) == 0);
     int port = rt_lan_server_port(server);
+    assert(rt_lan_server_set_pairing_code(server, "135790", err, sizeof(err)) == 0);
     assert(rt_lan_server_set_manifest(server, &m, err, sizeof(err)) == 0);
     char dst[1100];
     snprintf(dst, sizeof(dst), "%s/ipad/portal2", base);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, NULL, err, sizeof(err)) == 0);
+    rt_lan_client_options auth;
+    rt_lan_client_options_default(&auth);
+    snprintf(auth.pairing_code, sizeof(auth.pairing_code), "135790");
+    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &auth, err, sizeof(err)) == 0);
     char got[1200];
     snprintf(got, sizeof(got), "%s/maps/mp_coop_steam.bsp", dst);
     char buf[16] = "";
@@ -414,4 +418,41 @@ RT_CHECK(lan_library_downloaded_workshop_map) {
     rt_lan_manifest_free(&manifest);
     rt_lan_library_free(&lib);
     rm_rf(root);
+}
+
+RT_CHECK(lan_library_reuse_existing_map) {
+    char base[1024], mod_root[1100], root[1100];
+    tmp_root(base, sizeof(base));
+    snprintf(root, sizeof(root), "%s/client", base);
+    snprintf(mod_root, sizeof(mod_root), "%s/portal2", root);
+    struct stat st;
+    char err[256] = "";
+
+    // An existing Workshop-cache copy is promoted into maps/<map>.bsp without
+    // a network transfer so the client sync can skip downloading it.
+    char cache_bsp[1200], host_bsp[1200];
+    snprintf(cache_bsp, sizeof(cache_bsp), "%s/maps/workshop/292066663/999.bsp", mod_root);
+    write_bsp(cache_bsp, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    snprintf(host_bsp, sizeof(host_bsp), "%s/host999.bsp", base);
+    write_bsp(host_bsp, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    rt_lan_limits limits;
+    rt_lan_default_limits(&limits);
+    rt_lan_manifest m;
+    rt_lan_manifest_init(&m);
+    m.v = RT_LAN_VERSION;
+    snprintf(m.map_name, sizeof(m.map_name), "999");
+    assert(rt_lan_manifest_add_file(&m, "maps/999.bsp", host_bsp, &limits, err, sizeof(err)) == 0);
+    assert(rt_lan_library_reuse_existing_map(mod_root, &m, err, sizeof(err)) == 1);
+    char dest[1200];
+    snprintf(dest, sizeof(dest), "%s/maps/999.bsp", mod_root);
+    assert(stat(dest, &st) == 0);
+    {
+        FILE *fa = fopen(cache_bsp, "rb"), *fb = fopen(dest, "rb");
+        assert(fa && fb);
+        int ca, cb;
+        do { ca = fgetc(fa); cb = fgetc(fb); assert(ca == cb); } while (ca != EOF);
+        fclose(fa); fclose(fb);
+    }
+    rt_lan_manifest_free(&m);
+    rm_rf(base);
 }

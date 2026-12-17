@@ -56,10 +56,17 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
 int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *manifest,
                                   char *err, size_t errsize);
 
+// Map name to run on the host and serve to the client. Keep the original
+// basename so local, Workshop-cache and Steam Workshop copies of the same map
+// share one library entry and previously downloaded files are reused.
+int rt_lan_library_host_map_name(const rt_lan_map *map, char *out, size_t out_size);
+
 // Remember which pack/Workshop item a map came from after staging it into the
 // local overlay, so a later scan can still fetch its Workshop title.
 int rt_lan_library_set_map_pack(const char *mod_root, const char *map_name, const char *pack,
                                 char *err, size_t errsize);
+int rt_lan_library_set_map_title(const char *mod_root, const char *map_name, const char *title,
+                                 char *err, size_t errsize);
 
 // Build the manifest for selected maps (and their loose assets). `map_name`
 // and `state` ("hosting" or "idle") are written into the manifest header.
@@ -68,6 +75,12 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
                                   const char *state, const char *map_name, int udp_port,
                                   const rt_lan_limits *limits, rt_lan_manifest *out,
                                   char *err, size_t errsize);
+
+// If the manifest's primary map already exists locally (imported, previously
+// downloaded, or in a Workshop cache), make it available at its destination
+// path without downloading it again. Returns 1 if reused, 0 if not found.
+int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifest *manifest,
+                                      char *err, size_t errsize);
 
 // Standard macOS Workshop path (best effort); returns 1 if it exists.
 int rt_lan_default_workshop_root(char *out, size_t size);

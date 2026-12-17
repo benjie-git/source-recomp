@@ -16,6 +16,9 @@ int rt_console_drain(CPU *c, int max);
 int rt_console_execute(CPU *c, const char *line);
 // Drop queued commands (tests / teardown).
 void rt_console_clear(void);
+// Remove queued commands whose command name matches (e.g. "connect", "map").
+// Returns the number removed.
+int rt_console_cancel_command(const char *name);
 
 // ICvar helpers (libvstdlib.so, game profile slots). Return 0 when the
 // interface/command is not ready yet or fails validation.

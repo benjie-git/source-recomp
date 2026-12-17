@@ -23,9 +23,15 @@
 #include <stdlib.h>
 #if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
 #include "console.h"
+#include "game_profile.h"
 #include "game_state_mac.h"
+#include <string.h>
 void rt_mac_lan_ui_poll(void);
 void rt_mac_lan_ui_toggle(void);
+static int lan_ui_active(void) {
+    const rt_game_profile *profile = rt_game_profile_current();
+    return profile && profile->name && !strcmp(profile->name, "portal2");
+}
 #endif
 
 #define KIND_JOYSTICK 'SDLJ'
@@ -442,10 +448,14 @@ static void poll_into(CPU *c, uint32_t guest, int *got) {
 #if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
     // Mac LAN co-op: drain UI-queued console commands on the game thread,
     // poll menu visibility at a low rate, and let the AppKit panel update.
-    if (guest) {
+    if (guest && lan_ui_active()) {
         rt_console_drain(c, 4);
         rt_mac_game_state_poll(c, SDL_GetTicks64());
+        // Panel actions can run modal dialogs or file work; never hold the
+        // guest execution lock while AppKit is in a modal loop.
+        unsigned saved = rt_guest_suspend();
         rt_mac_lan_ui_poll();
+        rt_guest_resume(saved);
     }
 #endif
     if (!guest) {
@@ -490,7 +500,8 @@ static void poll_into(CPU *c, uint32_t guest, int *got) {
         fps_overlay_toggle();
 #if defined(RT_MAC_LAN_UI) && RT_MAC_LAN_UI
     // F8 opens/closes the LAN panel at any time, including in gameplay.
-    if (*got && event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.scancode == SDL_SCANCODE_F8)
+    if (*got && lan_ui_active() && event.type == SDL_KEYDOWN && !event.key.repeat &&
+        event.key.keysym.scancode == SDL_SCANCODE_F8)
         rt_mac_lan_ui_toggle();
 #endif
     if (*got) { log_input_event(&event); rt_sdl_event_to_guest(c, &event, guest, 1); }

@@ -10,12 +10,13 @@ typedef struct {
     const char *app_id;          // SteamAppId
     const char *cvar_interface;  // ICvar CreateInterface name in libvstdlib.so
     unsigned find_command_base;  // FindCommandBase slot in its vtable
+    const char *app_name;        // installed macOS app / support folder name
 } rt_game_profile;
 
-// Profile of this name; Portal 2 for NULL, "" or an unknown name.
+// Profile of this name; returns NULL for NULL, "" or an unknown name.
 const rt_game_profile *rt_game_profile_named(const char *name);
 // Currently running game (set by src/main.c on macOS and by the Info.plist
-// reader on iOS); Portal 2 until set.
+// reader on iOS); returns NULL when unknown / not set.
 const rt_game_profile *rt_game_profile_current(void);
-// Choose the current profile by name; unknown names keep Portal 2.
+// Choose the current profile by name; unknown names clear the current profile.
 void rt_game_profile_set_current(const char *name);

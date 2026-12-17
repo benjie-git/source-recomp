@@ -13,8 +13,7 @@ typedef struct {
     int back_taps;          // back taps on by default (P2_BACKTAP absent)
 } rt_ios_game;
 
-// Profile of this name; Portal 2 for NULL, "" or an unknown name (builds
-// without P2Game).
+// Profile of this name; NULL for unknown names (including missing P2Game).
 const rt_ios_game *rt_ios_game_named(const char *name);
-// Profile of the running app (Info.plist, read once); Portal 2 outside iOS.
+// Profile of the running app (Info.plist, read once); NULL when unknown.
 const rt_ios_game *rt_ios_current_game(void);

@@ -57,28 +57,44 @@ in the first slot (`runtime/ios/touch_controls.m`).
 
 Two copies of the game on the same network can play co-op without a Steam lobby.
 Both the Mac and iOS **LAN Co-op** panels have **Host** and **Join** tabs.
-The Host tab's built-in map list comes from the installed VPK files, so both
-sides already have the game data and no files need to be transferred. Both
-sides can also host Workshop maps; the Mac lists Steam-subscribed Workshop
-maps, while iOS lists Workshop maps that were previously downloaded over LAN
-because it has no Steam Workshop access.
+On the Mac the panel is reachable from the menu button and can be opened or
+closed at any time (including while playing) with **F8**. On iPhone/iPad it is
+shown only when **LAN Co-op** is enabled in the app's Settings page.
+
+The Host tab has **Built-in maps** and **Workshop maps** tabs. The built-in map
+list is generated from the installed VPK files, so both sides already have the
+game data and no files need to be transferred. Both sides can also host
+Workshop maps; the Mac lists Steam-subscribed Workshop maps (and can import a
+`.bsp` or map folder), while iOS lists Workshop maps that were previously
+downloaded over LAN because it has no Steam Workshop access. Hosting built-in
+levels needs no HTTP server; for Workshop maps the host serves missing files
+only until the joining device has downloaded them, then closes the HTTP server.
 
 Whenever a Mac or iOS client downloads a map from a LAN host, it saves the
 map and its pack/title metadata in its own user overlay. It then appears in
 that device's **Workshop maps** tab and can be hosted later to another device.
 
-- Choose a level or Workshop map and **Host selected**.
+- Choose a level or Workshop map and **Host selected**. The host shows a
+  pairing code; the joining device must enter it before downloading or
+  connecting. While hosting, the Join tab is disabled and the host is hidden
+  from its own nearby-host list. **Stop hosting** ends the session and restores
+  the host's LAN settings.
 - On the other device open **LAN Co-op**, switch to **Join**, pick the nearby
-  host and choose **Download & Join** (built-in levels connect without a
-  download).
+  host (or type its address manually), enter the host's pairing code and choose
+  **Download & Join** (built-in levels connect without a download). The panel
+  shows download progress and can cancel; after transfer it connects
+  automatically.
 - Enable the developer console in the game's keyboard options to host or join
   manually instead: **Host** `sv_lan 1` then `map mp_coop_lobby_3`; **Partner**
   `connect <host LAN address>`, for example `connect 192.168.1.21`. Use the LAN
   address even when both copies run on the same Mac: `127.0.0.1` does not reach
   the other copy.
 
-On iPhone/iPad, enable **LAN Co-op** in the app's Settings switch. iOS asks
-once for local network access: allow it.
+On iPhone/iPad, enable **LAN Co-op** in the app's Settings switch. The
+**Join LAN Game** button then appears in the game menus. iOS asks once for
+local network access: allow it. The panel can host built-in levels (and
+Workshop maps already downloaded over LAN), or join a nearby Mac; touch
+controls are suppressed while the panel is open. See [ios.md](ios.md#lan-co-op).
 
 | Case | Status |
 |---|---|

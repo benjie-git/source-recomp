@@ -179,6 +179,11 @@ RT_CHECK(lan_path_safety) {
     char err[256] = "";
     assert(rt_lan_validate_relpath("maps/mp_coop_x.bsp", err, sizeof(err)) == 0);
     assert(rt_lan_validate_relpath("materials/a b/c.vmt", err, sizeof(err)) == 0);
+    assert(rt_lan_path_allowed("maps/mp_coop_x.bsp", err, sizeof(err)) == 0);
+    assert(rt_lan_path_allowed("materials/a b/c.vmt", err, sizeof(err)) == 0);
+    assert(rt_lan_path_allowed("cfg/autoexec.cfg", err, sizeof(err)) < 0);
+    assert(rt_lan_path_allowed("materials/payload.cfg", err, sizeof(err)) < 0);
+    assert(rt_lan_path_allowed("bin/client.dll", err, sizeof(err)) < 0);
     const char *bad[] = {"", "/abs", "../x", "a/../b", "a/./b", "a//b", "a/", "a\\b", "a/\001b"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
         assert(rt_lan_validate_relpath(bad[i], err, sizeof(err)) < 0);
@@ -198,8 +203,12 @@ RT_CHECK(lan_path_safety) {
     snprintf(f, sizeof(f), "%s/maps/Foo.bsp", root);
     write_file(f, "map", 3);
     assert(rt_lan_resolve_under_root(root, "maps/Foo.bsp", 0, resolved, sizeof(resolved), err, sizeof(err)) == 0);
+    // maps/foo.bsp names the same file as maps/Foo.bsp only on a
+    // case-insensitive volume; a case-sensitive one allows creating it.
+    int case_insensitive = access(f, F_OK) == 0;
     assert(rt_lan_resolve_under_root(root, "maps/foo.bsp", 0, resolved, sizeof(resolved), err, sizeof(err)) < 0);
-    assert(rt_lan_resolve_under_root(root, "maps/foo.bsp", 1, resolved, sizeof(resolved), err, sizeof(err)) < 0);
+    int lower_write = rt_lan_resolve_under_root(root, "maps/foo.bsp", 1, resolved, sizeof(resolved), err, sizeof(err));
+    assert(case_insensitive ? lower_write < 0 : lower_write == 0);
     assert(rt_lan_resolve_under_root(root, "maps/New.bsp", 1, resolved, sizeof(resolved), err, sizeof(err)) == 0);
     // Symlink destination rejected even if it points inside.
     snprintf(link, sizeof(link), "%s/maps/link.bsp", root);
@@ -315,11 +324,18 @@ RT_CHECK(lan_server_client_roundtrip) {
     assert(rt_lan_server_start(&server, "127.0.0.1", 0, src, &limits, err, sizeof(err)) == 0);
     int port = rt_lan_server_port(server);
     assert(port > 0);
+    assert(rt_lan_server_set_pairing_code(server, "135790", err, sizeof(err)) == 0);
     assert(rt_lan_server_set_manifest(server, &m, err, sizeof(err)) == 0);
     assert(rt_lan_server_done(server) == 0);
 
+    rt_lan_client_options auth;
+    rt_lan_client_options_default(&auth);
+    snprintf(auth.pairing_code, sizeof(auth.pairing_code), "135790");
+
     rt_lan_manifest info;
-    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, NULL, err, sizeof(err)) == 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, NULL, err, sizeof(err)) < 0);
+    assert(strstr(err, "HTTP 401"));
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, &auth, err, sizeof(err)) == 0);
     assert(info.file_count == 3 && info.total_bytes == m.total_bytes);
     assert(!strcmp(info.host, "Test Mac") && !strcmp(info.map, "mp_coop_lan"));
     assert(!strcmp(info.map_name, "mp_coop_lan") && !strcmp(info.map_title, "LAN Workshop Test"));
@@ -327,21 +343,22 @@ RT_CHECK(lan_server_client_roundtrip) {
     rt_lan_manifest_free(&info);
 
     // Wrong game / mod rejected.
-    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "hl2", "hl2", &info, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "hl2", "hl2", &info, &auth, err, sizeof(err)) < 0);
     assert(strstr(err, "different game"));
-    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "hl2", &info, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "hl2", &info, &auth, err, sizeof(err)) < 0);
     // Oversized manifest under a small limit.
     rt_lan_limits tiny = limits;
     tiny.max_total = 100;
-    assert(rt_lan_client_fetch_info("127.0.0.1", port, &tiny, "portal2", "portal2", &info, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &tiny, "portal2", "portal2", &info, &auth, err, sizeof(err)) < 0);
     rt_lan_limits tiny_file = limits;
     tiny_file.max_file = 100;
-    assert(rt_lan_client_fetch_info("127.0.0.1", port, &tiny_file, "portal2", "portal2", &info, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &tiny_file, "portal2", "portal2", &info, &auth, err, sizeof(err)) < 0);
 
     // Full transfer.
     ProgressState ps = {0};
     rt_lan_client_options opt;
     rt_lan_client_options_default(&opt);
+    memcpy(opt.pairing_code, auth.pairing_code, sizeof(opt.pairing_code));
     opt.progress = progress_cb;
     opt.ctx = &ps;
     assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &opt, err, sizeof(err)) == 0);
@@ -382,26 +399,34 @@ RT_CHECK(lan_server_client_roundtrip) {
     assert(utimes(d1, old_times) == 0);
     struct stat before, after;
     assert(stat(d1, &before) == 0);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, NULL, err, sizeof(err)) == 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &auth, err, sizeof(err)) == 0);
     assert(stat(d1, &after) == 0 && before.st_ino == after.st_ino && before.st_mtime == after.st_mtime);
 
-    // Changed local copy (wrong hash) is replaced.
+    // Existing local file with different content is never replaced.
     write_file(d2, "corrupt", 7);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, NULL, err, sizeof(err)) == 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &auth, err, sizeof(err)) < 0);
+    assert(strstr(err, "refusing to replace"));
+    assert(rt_lan_sha256_file(d2, hash, NULL, NULL, 0) == 0 && strcmp(hash, m.files[1].sha256));
+    unlink(d2);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &auth, err, sizeof(err)) == 0);
     assert(rt_lan_sha256_file(d2, hash, NULL, NULL, 0) == 0 && !strcmp(hash, m.files[1].sha256));
 
-    // Cancel mid-sync returns -2 and leaves the existing file alone.
-    write_file(d2, "corrupt", 7);
+    // Cancel mid-sync returns -2 and installs no files from the partial set.
+    char dst_cancel[1100];
+    snprintf(dst_cancel, sizeof(dst_cancel), "%s/dst_cancel", base);
     ProgressState cancel_state = {0};
     cancel_state.cancel_after = 1;
     opt.cancelled = cancel_cb;
     opt.ctx = &cancel_state;
-    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &opt, err, sizeof(err)) == -2);
-    assert(rt_lan_sha256_file(d2, hash, NULL, NULL, 0) == 0 && strcmp(hash, m.files[1].sha256));
+    assert(rt_lan_client_sync("127.0.0.1", port, dst_cancel, &m, &limits, &opt, err, sizeof(err)) == -2);
+    char cancel_file[1200];
+    snprintf(cancel_file, sizeof(cancel_file), "%s/maps/mp_coop_lan.bsp", dst_cancel);
+    struct stat cancel_st;
+    assert(lstat(cancel_file, &cancel_st) != 0);
     opt.cancelled = NULL;
     opt.ctx = &ps;
     opt.progress = progress_cb;
-    assert(rt_lan_client_sync("127.0.0.1", port, dst, &m, &limits, &opt, err, sizeof(err)) == 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst_cancel, &m, &limits, &opt, err, sizeof(err)) == 0);
 
     // File in client manifest but absent on the server -> HTTP 404.
     rt_lan_manifest m_missing;
@@ -412,7 +437,7 @@ RT_CHECK(lan_server_client_roundtrip) {
     assert(rt_lan_manifest_add_file(&m_missing, "maps/missing.bsp", extra, &limits, err, sizeof(err)) == 0);
     char dst_missing[1100];
     snprintf(dst_missing, sizeof(dst_missing), "%s/dst_missing", base);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst_missing, &m_missing, &limits, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst_missing, &m_missing, &limits, &auth, err, sizeof(err)) < 0);
     assert(strstr(err, "HTTP 404"));
     rt_lan_manifest_free(&m_missing);
 
@@ -423,7 +448,7 @@ RT_CHECK(lan_server_client_roundtrip) {
     write_file(p1, tampered, n1);
     char dst_hash[1100];
     snprintf(dst_hash, sizeof(dst_hash), "%s/dst_hash", base);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst_hash, &m, &limits, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst_hash, &m, &limits, &auth, err, sizeof(err)) < 0);
     assert(strstr(err, "hash mismatch"));
     char absent[1200];
     snprintf(absent, sizeof(absent), "%s/maps/mp_coop_lan.bsp", dst_hash);
@@ -434,7 +459,7 @@ RT_CHECK(lan_server_client_roundtrip) {
     write_file(p1, tampered, 100);
     char dst_size[1100];
     snprintf(dst_size, sizeof(dst_size), "%s/dst_size", base);
-    assert(rt_lan_client_sync("127.0.0.1", port, dst_size, &m, &limits, NULL, err, sizeof(err)) < 0);
+    assert(rt_lan_client_sync("127.0.0.1", port, dst_size, &m, &limits, &auth, err, sizeof(err)) < 0);
     assert(strstr(err, "size mismatch"));
 
     // Interrupted transfer from a raw server (declares 100 bytes, sends 10).
@@ -500,5 +525,11 @@ RT_CHECK(lan_console_queue) {
     assert(!strcmp(rt_game_profile_current()->name, "hl2"));
     assert(!strcmp(rt_game_profile_named("portal1")->mod, "portal"));
     rt_game_profile_set_current("portal2");
-    assert(rt_game_profile_named("unknown") == p2);
+    assert(!strcmp(p2->app_name, "Portal 2 Natif"));
+    assert(rt_game_profile_named("unknown") == NULL);
+    assert(rt_game_profile_named(NULL) == NULL);
+    rt_game_profile_set_current("portalstoriesmel");
+    assert(rt_game_profile_current() == NULL);
+    rt_game_profile_set_current("portal2");
+    assert(rt_game_profile_current() == p2);
 }

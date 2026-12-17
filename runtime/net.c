@@ -289,7 +289,10 @@ static int local_hostname(const char *name) {
     char host[256];
     if (gethostname(host, sizeof(host))) return 0;
     host[sizeof(host) - 1] = 0;
-    if (!strcmp(name, "localhost") || !strcasecmp(name, host)) return 1;
+    // localhost must keep resolving to loopback first; only the machine's own
+    // host name needs the LAN interface injected/reordered for net_local_adr.
+    if (!strcmp(name, "localhost")) return 0;
+    if (!strcasecmp(name, host)) return 1;
     const char *h = host, *n = name;
     size_t hl = strlen(h), nl = strlen(n);
     if (hl > 6 && !strcasecmp(h + hl - 6, ".local")) hl -= 6;

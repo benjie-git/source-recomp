@@ -1,5 +1,6 @@
 #include "lan_library.h"
 #include "game_profile.h"
+#include "posix.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -165,6 +166,15 @@ static int name_is_opaque(const char *name) {
     }
     if (digits == (int)n) return 1;
     return hex && n >= 12 && digits > 0;
+}
+
+int rt_lan_library_host_map_name(const rt_lan_map *map, char *out, size_t out_size) {
+    if (!map || !out || !out_size) return -1;
+    if (snprintf(out, out_size, "%s", map->name) >= (int)out_size) {
+        snprintf(out, out_size, "%.*s", (int)out_size - 1, map->name);
+        return -1;
+    }
+    return 0;
 }
 
 static int path_exists_dir(const char *path) {
@@ -677,9 +687,9 @@ static int copy_file(const char *src, const char *dst, char *err, size_t errsize
     if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(in); set_err(err, errsize, "not a regular file: %s", src); return -1;
     }
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
     if (out < 0) {
-        set_err(err, errsize, "cannot write %s: %s", dst, strerror(errno));
+        set_err(err, errsize, "cannot create %s: %s", dst, strerror(errno));
         close(in);
         return -1;
     }
@@ -706,6 +716,8 @@ static int copy_file(const char *src, const char *dst, char *err, size_t errsize
     }
     return 0;
 }
+
+static int same_file_content(const char *a, const char *b, int *same);
 
 static int copy_tree_relative(const char *src_root, const char *rel_dir, const char *dst_root,
                               char *err, size_t errsize) {
@@ -742,7 +754,60 @@ static int copy_tree_relative(const char *src_root, const char *rel_dir, const c
                 *slash = 0;
                 if (mkdir_p(parent, err, errsize) < 0) { rc = -1; break; }
             }
-            if (copy_file(src, dst, err, errsize) < 0) { rc = -1; break; }
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) == 0) {
+                if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+                    set_err(err, errsize, "unsafe destination: %s", child_rel);
+                    rc = -1; break;
+                }
+                int same = 0;
+                if (same_file_content(src, dst, &same) < 0 || !same) {
+                    set_err(err, errsize, "a file named %s already exists; refusing to overwrite it", child_rel);
+                    rc = -1; break;
+                }
+            } else if (copy_file(src, dst, err, errsize) < 0) { rc = -1; break; }
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+static int check_tree_conflicts(const char *src_root, const char *rel_dir, const char *dst_root,
+                                char *err, size_t errsize) {
+    char src_dir[PATH_MAX];
+    if (snprintf(src_dir, sizeof(src_dir), "%s/%s", src_root, rel_dir) >= (int)sizeof(src_dir)) {
+        set_err(err, errsize, "path too long"); return -1;
+    }
+    DIR *d = opendir(src_dir);
+    if (!d) return 0;
+    int rc = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char rel[PATH_MAX], src[PATH_MAX], dst[PATH_MAX];
+        if (snprintf(rel, sizeof(rel), "%s/%s", rel_dir, ent->d_name) >= (int)sizeof(rel) ||
+            snprintf(src, sizeof(src), "%s/%s", src_root, rel) >= (int)sizeof(src) ||
+            snprintf(dst, sizeof(dst), "%s/%s", dst_root, rel) >= (int)sizeof(dst)) {
+            set_err(err, errsize, "path too long"); rc = -1; break;
+        }
+        struct stat st;
+        if (lstat(src, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (check_tree_conflicts(src_root, rel, dst_root, err, errsize) < 0) { rc = -1; break; }
+        } else if (S_ISREG(st.st_mode)) {
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) == 0) {
+                if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+                    set_err(err, errsize, "unsafe destination: %s", rel);
+                    rc = -1; break;
+                }
+                int same = 0;
+                if (same_file_content(src, dst, &same) < 0 || !same) {
+                    set_err(err, errsize, "a file named %s already exists; refusing to overwrite it", rel);
+                    rc = -1; break;
+                }
+            }
         }
     }
     closedir(d);
@@ -758,6 +823,34 @@ static int same_file_content(const char *a, const char *b, int *same) {
     if (rt_lan_sha256_file(a, ha, NULL, NULL, 0) < 0) return -1;
     if (rt_lan_sha256_file(b, hb, NULL, NULL, 0) < 0) return -1;
     *same = !strcmp(ha, hb);
+    return 0;
+}
+
+int rt_lan_library_set_map_title(const char *mod_root, const char *map_name, const char *title,
+                                 char *err, size_t errsize) {
+    if (err && errsize) err[0] = 0;
+    if (!mod_root || !map_name || !*map_name || !title || !*title) {
+        set_err(err, errsize, "invalid map title argument");
+        return -1;
+    }
+    char root_real[PATH_MAX];
+    if (!realpath(mod_root, root_real)) {
+        if (errno == ENOENT) {
+            if (mkdir_p(mod_root, err, errsize) < 0) return -1;
+            if (!realpath(mod_root, root_real)) { set_err(err, errsize, "overlay unavailable"); return -1; }
+        } else { set_err(err, errsize, "overlay unavailable: %s", strerror(errno)); return -1; }
+    }
+    char dir[PATH_MAX], path[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s/lan_titles", root_real) >= (int)sizeof(dir) ||
+        snprintf(path, sizeof(path), "%s/lan_titles/%s.title", root_real, map_name) >= (int)sizeof(path)) {
+        set_err(err, errsize, "path too long");
+        return -1;
+    }
+    if (mkdir_p(dir, err, errsize) < 0) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) { set_err(err, errsize, "cannot write title metadata: %s", strerror(errno)); return -1; }
+    fprintf(f, "%s\n", title);
+    if (fclose(f) != 0) { set_err(err, errsize, "cannot write title metadata"); return -1; }
     return 0;
 }
 
@@ -802,6 +895,7 @@ int rt_lan_library_import_bsp(const char *mod_root, const char *bsp_path,
         if (copy_file(real_src, dest, err, errsize) < 0) return -1;
     }
     if (write_pack_sidecar(root_real, name, name, err, errsize) < 0) return -1;
+    rt_paths_invalidate();
     if (map_name) snprintf(map_name, map_name_size, "%s", name);
     return 0;
 }
@@ -866,6 +960,12 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
     pack_base = pack_base ? pack_base + 1 : folder_real;
     char pack[128];
     snprintf(pack, sizeof(pack), "%s", pack_base[0] ? pack_base : "import");
+    static const char *asset_dirs[] = {"materials", "models", "sound", "particles", "scripts", "resource"};
+    if (!failed) {
+        for (size_t i = 0; !failed && i < sizeof(asset_dirs) / sizeof(*asset_dirs); ++i) {
+            if (check_tree_conflicts(folder_real, asset_dirs[i], root_real, err, errsize) < 0) failed = 1;
+        }
+    }
     if (!failed) {
         char dst_maps[PATH_MAX];
         snprintf(dst_maps, sizeof(dst_maps), "%s/maps", root_real);
@@ -874,9 +974,15 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
             char src[PATH_MAX], dst[PATH_MAX];
             snprintf(src, sizeof(src), "%s/maps/%s", folder_real, names[i]);
             snprintf(dst, sizeof(dst), "%s/maps/%s", root_real, names[i]);
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) == 0) {
+                int same = 0;
+                if (same_file_content(src, dst, &same) == 0 && same) continue;
+                set_err(err, errsize, "a map named %s already exists; refusing to overwrite it", names[i]);
+                failed = 1; break;
+            }
             if (copy_file(src, dst, err, errsize) < 0) failed = 1;
         }
-        static const char *asset_dirs[] = {"materials", "models", "sound", "particles", "scripts", "resource"};
         for (size_t i = 0; !failed && i < sizeof(asset_dirs) / sizeof(*asset_dirs); ++i) {
             if (copy_tree_relative(folder_real, asset_dirs[i], root_real, err, errsize) < 0) failed = 1;
         }
@@ -889,6 +995,7 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
     for (size_t i = 0; i < count; ++i) free(names[i]);
     free(names);
     if (failed) return -1;
+    rt_paths_invalidate();
     if (pack_name) snprintf(pack_name, pack_name_size, "%s", pack);
     return 0;
 }
@@ -906,8 +1013,20 @@ static int add_asset_tree(rt_lan_manifest *out, const char *root, const char *re
     if (snprintf(dir, sizeof(dir), "%s/%s", root, rel_dir) >= (int)sizeof(dir)) {
         set_err(err, errsize, "path too long"); return -1;
     }
-    DIR *d = opendir(dir);
-    if (!d) return 0;
+    // Open the directory without following a symlink at any level: a linked
+    // folder could otherwise publish arbitrary files from elsewhere.
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) {
+        if (errno == ENOENT) return 0;
+        if (errno == ELOOP) {
+            set_err(err, errsize, "symlinked asset folder rejected: %s", rel_dir);
+            return -1;
+        }
+        set_err(err, errsize, "cannot open asset folder %s: %s", rel_dir, strerror(errno));
+        return -1;
+    }
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); set_err(err, errsize, "cannot read asset folder %s: %s", rel_dir, strerror(errno)); return -1; }
     struct dirent *ent;
     int rc = 0;
     while ((ent = readdir(d))) {
@@ -919,10 +1038,18 @@ static int add_asset_tree(rt_lan_manifest *out, const char *root, const char *re
         }
         struct stat st;
         if (lstat(full, &st) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISLNK(st.st_mode)) {
+            set_err(err, errsize, "symlink rejected in asset folder: %s", rel);
+            rc = -1; break;
+        }
         if (S_ISDIR(st.st_mode)) {
             if (add_asset_tree(out, root, rel, limits, err, errsize) < 0) { rc = -1; break; }
         } else if (S_ISREG(st.st_mode)) {
+            char perr[128];
+            if (rt_lan_path_allowed(rel, perr, sizeof(perr)) < 0) {
+                fprintf(stderr, "[lan] skipping non-asset file: %s\n", rel);
+                continue;
+            }
             if (manifest_has_path(out, rel)) continue;
             if (rt_lan_manifest_add_file(out, rel, full, limits, err, errsize) < 0) { rc = -1; break; }
         }
@@ -956,15 +1083,23 @@ int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *m
     for (size_t i = 0; i < m->file_count; ++i) {
         const rt_lan_file *f = &m->files[i];
         if (!f->source[0]) continue;
+        if (rt_lan_path_allowed(f->path, err, errsize) < 0) return -1;
         char src[PATH_MAX];
         if (!realpath(f->source, src)) { set_err(err, errsize, "source missing: %s", f->source); return -1; }
         char dst[PATH_MAX];
         if (rt_lan_resolve_under_root(root, f->path, 1, dst, sizeof(dst), err, errsize) < 0) return -1;
-        char dst_real[PATH_MAX];
-        if (realpath(dst, dst_real)) {
-            if (!strcmp(src, dst_real)) continue;
+        struct stat dst_st;
+        if (lstat(dst, &dst_st) == 0) {
+            if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+                set_err(err, errsize, "unsafe destination: %s", f->path);
+                return -1;
+            }
+            char dst_real[PATH_MAX];
+            if (realpath(dst, dst_real) && !strcmp(src, dst_real)) continue;
             int same = 0;
             if (same_file_content(src, dst, &same) == 0 && same) continue;
+            set_err(err, errsize, "destination already exists, refusing to overwrite: %s", f->path);
+            return -1;
         }
         char parent[PATH_MAX];
         snprintf(parent, sizeof(parent), "%s", dst);
@@ -986,7 +1121,61 @@ int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *m
         }
         fprintf(stderr, "[lan] staged %s from %s\n", f->path, src);
     }
+    rt_paths_invalidate();
     return 0;
+}
+
+int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifest *manifest,
+                                      char *err, size_t errsize) {
+    if (err && errsize) err[0] = 0;
+    if (!mod_root || !manifest || manifest->map_builtin || !manifest->map_name[0]) return 0;
+    char rel[RT_LAN_PATH_MAX];
+    if (snprintf(rel, sizeof(rel), "maps/%s.bsp", manifest->map_name) >= (int)sizeof(rel)) return 0;
+    const rt_lan_file *wanted = NULL;
+    for (size_t i = 0; i < manifest->file_count; ++i)
+        if (!strcmp(manifest->files[i].path, rel)) { wanted = &manifest->files[i]; break; }
+    if (!wanted) return 0;
+    char root[PATH_MAX];
+    if (!realpath(mod_root, root)) {
+        if (mkdir_p(mod_root, err, errsize) < 0) return 0;
+        if (!realpath(mod_root, root)) return 0;
+    }
+    char dest[PATH_MAX];
+    if (rt_lan_resolve_under_root(root, rel, 1, dest, sizeof(dest), err, errsize) < 0) return 0;
+    struct stat st;
+    if (lstat(dest, &st) == 0) return 0; // client sync will verify/skip it
+    char workshop_root[PATH_MAX] = "";
+    rt_lan_default_workshop_root(workshop_root, sizeof(workshop_root));
+    rt_lan_scan_options opt = {
+        .mod_root = mod_root,
+        .workshop_root = workshop_root[0] ? workshop_root : NULL,
+        .show_all = 1,
+    };
+    rt_lan_library lib;
+    if (rt_lan_library_scan(&lib, &opt, err, errsize) < 0) return 0;
+    int reused = 0;
+    for (size_t i = 0; i < lib.count && !reused; ++i) {
+        const rt_lan_map *m = &lib.maps[i];
+        if (m->source == RT_LAN_MAP_BUILTIN || m->size != wanted->size) continue;
+        if (strcmp(m->name, manifest->map_name) && strcmp(m->rel_path, rel)) continue;
+        char src_real[PATH_MAX];
+        if (!realpath(m->source_path, src_real) || !strcmp(src_real, dest)) continue;
+        char hash[65];
+        if (rt_lan_sha256_file(src_real, hash, NULL, NULL, 0) < 0 || strcmp(hash, wanted->sha256)) continue;
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", dest);
+        char *slash = strrchr(parent, '/');
+        if (slash) { *slash = 0; if (mkdir_p(parent, err, errsize) < 0) break; }
+        if (link(src_real, dest) != 0) {
+            if (copy_file(src_real, dest, err, errsize) < 0) break;
+        }
+        fprintf(stderr, "[lan] reusing local map %s for %s\n", m->source_path, rel);
+        rt_paths_invalidate();
+        reused = 1;
+    }
+    rt_lan_library_free(&lib);
+    if (err && errsize) err[0] = 0;
+    return reused;
 }
 
 int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *selected,
@@ -1007,9 +1196,11 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
     snprintf(out->host, sizeof(out->host), "%s", host ? host : "");
     snprintf(out->state, sizeof(out->state), "%s", state && *state ? state : "hosting");
     snprintf(out->map, sizeof(out->map), "%s", map_name ? map_name : "");
+    char primary_name[128] = "";
     if (selected_count && selected) {
         const rt_lan_map *primary = &selected[0];
-        snprintf(out->map_name, sizeof(out->map_name), "%s", primary->name);
+        rt_lan_library_host_map_name(primary, primary_name, sizeof(primary_name));
+        snprintf(out->map_name, sizeof(out->map_name), "%s", primary_name);
         snprintf(out->map_title, sizeof(out->map_title), "%s", primary->title);
         snprintf(out->map_pack, sizeof(out->map_pack), "%s", primary->pack);
         snprintf(out->workshop_id, sizeof(out->workshop_id), "%s", primary->workshop_id);
@@ -1021,11 +1212,15 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
     for (size_t i = 0; i < selected_count; ++i) {
         const rt_lan_map *m = &selected[i];
         if (m->source == RT_LAN_MAP_BUILTIN) continue;
-        if (rt_lan_validate_relpath(m->rel_path, err, errsize) < 0) {
+        char host_name[128];
+        rt_lan_library_host_map_name(m, host_name, sizeof(host_name));
+        char rel[RT_LAN_PATH_MAX];
+        snprintf(rel, sizeof(rel), "maps/%s.bsp", host_name);
+        if (rt_lan_validate_relpath(rel, err, errsize) < 0) {
             rt_lan_manifest_free(out); return -1;
         }
-        if (!manifest_has_path(out, m->rel_path) &&
-            rt_lan_manifest_add_file(out, m->rel_path, m->source_path, limits, err, errsize) < 0) {
+        if (!manifest_has_path(out, rel) &&
+            rt_lan_manifest_add_file(out, rel, m->source_path, limits, err, errsize) < 0) {
             rt_lan_manifest_free(out); return -1;
         }
         if (m->source == RT_LAN_MAP_LOCAL && !local_assets_done) {

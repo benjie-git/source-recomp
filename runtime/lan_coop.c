@@ -1,4 +1,5 @@
 #include "lan_coop.h"
+#include "posix.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -47,6 +48,25 @@ static rt_lan_limits effective_limits(const rt_lan_limits *limits) {
     if (!l.max_files || l.max_files > RT_LAN_MAX_FILES) l.max_files = RT_LAN_MAX_FILES;
     return l;
 }
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+}
+
+static void set_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+#define RT_LAN_HEADER_TIMEOUT_MS 10000ull
+#define RT_LAN_REQUEST_TIMEOUT_MS (5ull * 60ull * 1000ull)
+#define RT_LAN_SESSION_TIMEOUT_MS (30ull * 60ull * 1000ull)
 
 // ---- SHA-256 --------------------------------------------------------------
 typedef struct {
@@ -667,6 +687,47 @@ int rt_lan_validate_relpath(const char *relpath, char *err, size_t errsize) {
     return 0;
 }
 
+static int is_ci_ext(const char *path, const char *const *exts, size_t ext_count) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return 0;
+    for (size_t i = 0; i < ext_count; ++i)
+        if (!strcasecmp(dot, exts[i])) return 1;
+    return 0;
+}
+
+// Only files needed to load/play a map may be received or staged. This keeps
+// manifests from writing cfg/, bin/, saves, or other arbitrary game files.
+int rt_lan_path_allowed(const char *relpath, char *err, size_t errsize) {
+    if (rt_lan_validate_relpath(relpath, err, errsize) < 0) return -1;
+    const char *slash = strchr(relpath, '/');
+    if (!slash) { set_err(err, errsize, "file must be inside an asset directory: %s", relpath); return -1; }
+    size_t dlen = (size_t)(slash - relpath);
+    const char *file = slash + 1;
+    static const char *const map_exts[] = {".bsp"};
+    static const char *const mat_exts[] = {".vmt", ".vtf", ".vmat", ".png", ".jpg", ".jpeg", ".tga"};
+    static const char *const model_exts[] = {".mdl", ".vvd", ".vtx", ".phy", ".ani", ".vta"};
+    static const char *const sound_exts[] = {".wav", ".mp3", ".ogg", ".txt"};
+    static const char *const particle_exts[] = {".pcf"};
+    static const char *const script_exts[] = {".txt", ".vdf", ".nut", ".res", ".lst"};
+    static const char *const resource_exts[] = {".res", ".txt", ".dat"};
+    static const char *const scene_exts[] = {".vcd"};
+    const char *const *exts = NULL;
+    size_t ext_count = 0;
+    if (dlen == 4 && !strncasecmp(relpath, "maps", 4)) { exts = map_exts; ext_count = 1; }
+    else if (dlen == 9 && !strncasecmp(relpath, "materials", 9)) { exts = mat_exts; ext_count = sizeof(mat_exts)/sizeof(*mat_exts); }
+    else if (dlen == 6 && !strncasecmp(relpath, "models", 6)) { exts = model_exts; ext_count = sizeof(model_exts)/sizeof(*model_exts); }
+    else if (dlen == 5 && !strncasecmp(relpath, "sound", 5)) { exts = sound_exts; ext_count = sizeof(sound_exts)/sizeof(*sound_exts); }
+    else if (dlen == 9 && !strncasecmp(relpath, "particles", 9)) { exts = particle_exts; ext_count = 1; }
+    else if (dlen == 7 && !strncasecmp(relpath, "scripts", 7)) { exts = script_exts; ext_count = sizeof(script_exts)/sizeof(*script_exts); }
+    else if (dlen == 8 && !strncasecmp(relpath, "resource", 8)) { exts = resource_exts; ext_count = sizeof(resource_exts)/sizeof(*resource_exts); }
+    else if (dlen == 6 && !strncasecmp(relpath, "scenes", 6)) { exts = scene_exts; ext_count = 1; }
+    if (!exts || !is_ci_ext(file, exts, ext_count)) {
+        set_err(err, errsize, "file type not allowed for map transfer: %s", relpath);
+        return -1;
+    }
+    return 0;
+}
+
 static int component_exact(const char *dir, const char *name) {
     DIR *d = opendir(dir);
     if (!d) return -1;
@@ -782,6 +843,26 @@ int rt_lan_local_ip(char *out, size_t size) {
     return result;
 }
 
+int rt_lan_generate_pairing_code(char *out, size_t out_size) {
+    if (!out || out_size < 5) return -1;
+    unsigned char bytes[4] = {0};
+    int fd = open("/dev/urandom", O_RDONLY);
+    int got = 0;
+    if (fd >= 0) {
+        ssize_t n = read(fd, bytes, sizeof(bytes));
+        if (n > 0) got = 1;
+        close(fd);
+    }
+    if (!got) {
+        uint64_t t = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16);
+        memcpy(bytes, &t, sizeof(bytes));
+    }
+    uint32_t v = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+                 ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+    snprintf(out, out_size, "%04u", (unsigned)(v % 10000u));
+    return 0;
+}
+
 // ---- HTTP server ----------------------------------------------------------
 struct rt_lan_server {
     int listen_fd;
@@ -797,6 +878,8 @@ struct rt_lan_server {
     int has_manifest;
     char *manifest_json;
     size_t manifest_len;
+    char pairing_code[32];
+    uint64_t session_deadline_ms;
 };
 
 static int send_all(int fd, const void *data, size_t len) {
@@ -810,16 +893,16 @@ static int send_all(int fd, const void *data, size_t len) {
     return 0;
 }
 
-static void send_simple(int fd, int status, const char *reason, const char *body) {
+static int send_simple(int fd, int status, const char *reason, const char *body) {
     char head[512];
     size_t blen = body ? strlen(body) : 0;
     int n = snprintf(head, sizeof(head),
                      "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                      status, reason, blen);
-    if (n > 0 && n < (int)sizeof(head)) {
-        send_all(fd, head, (size_t)n);
-        if (body && blen) send_all(fd, body, blen);
-    }
+    if (n <= 0 || n >= (int)sizeof(head)) return -1;
+    if (send_all(fd, head, (size_t)n) < 0) return -1;
+    if (body && blen && send_all(fd, body, blen) < 0) return -1;
+    return 0;
 }
 
 static int hexdigit(char c) {
@@ -867,11 +950,56 @@ static int server_manifest_has(const rt_lan_server *s, const char *relpath) {
     return 0;
 }
 
+static int request_header_value(const char *req, const char *name, char *out, size_t cap) {
+    if (!req || !name || !out || !cap) return 0;
+    const char *p = strchr(req, '\n');
+    if (!p) return 0;
+    p++;
+    size_t nlen = strlen(name);
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol ? eol : p + strlen(p);
+        if (end > p && end[-1] == '\r') --end;
+        if (end == p) break;
+        if ((size_t)(end - p) > nlen && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
+            const char *v = p + nlen + 1;
+            while (v < end && (*v == ' ' || *v == '\t')) ++v;
+            const char *ve = end;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) --ve;
+            size_t len = (size_t)(ve - v);
+            if (len >= cap) len = cap - 1;
+            memcpy(out, v, len);
+            out[len] = 0;
+            return 1;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
 static void server_handle(rt_lan_server *s, int fd) {
+    uint64_t now = mono_ms();
+    uint64_t header_deadline = now + RT_LAN_HEADER_TIMEOUT_MS;
+    uint64_t request_deadline = now + RT_LAN_REQUEST_TIMEOUT_MS;
     char req[RT_LAN_MAX_REQUEST + 1];
     size_t used = 0;
     int header_done = 0;
     while (used < RT_LAN_MAX_REQUEST) {
+        uint64_t t = mono_ms();
+        if (t >= header_deadline) {
+            send_simple(fd, 408, "Request Timeout", "request header timeout\n");
+            fprintf(stderr, "[lan] request header timeout\n");
+            return;
+        }
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, (int)(header_deadline - t));
+        if (pr < 0) { if (errno == EINTR) continue; return; }
+        if (pr == 0) {
+            send_simple(fd, 408, "Request Timeout", "request header timeout\n");
+            fprintf(stderr, "[lan] request header timeout\n");
+            return;
+        }
         ssize_t n = recv(fd, req + used, RT_LAN_MAX_REQUEST - used, 0);
         if (n < 0) { if (errno == EINTR) continue; return; }
         if (n == 0) break;
@@ -885,15 +1013,15 @@ static void server_handle(rt_lan_server *s, int fd) {
         return;
     }
     req[used] = 0;
+    // Keep req intact (including headers) for the pairing-code check.
     char *line_end = strstr(req, "\r\n");
     if (!line_end) line_end = strchr(req, '\n');
-    if (line_end) *line_end = 0;
     char method[16], target[RT_LAN_PATH_MAX * 3 + 32], version[16];
-    char *sp1 = strchr(req, ' ');
-    char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
-    if (!sp1 || !sp2 || sp1 - req >= (ptrdiff_t)sizeof(method) ||
+    char *sp1 = line_end ? memchr(req, ' ', (size_t)(line_end - req)) : NULL;
+    char *sp2 = sp1 ? memchr(sp1 + 1, ' ', (size_t)(line_end - (sp1 + 1))) : NULL;
+    if (!line_end || !sp1 || !sp2 || sp1 - req >= (ptrdiff_t)sizeof(method) ||
         sp2 - (sp1 + 1) >= (ptrdiff_t)sizeof(target) ||
-        strlen(sp2 + 1) >= sizeof(version)) {
+        (size_t)(line_end - (sp2 + 1)) >= sizeof(version)) {
         send_simple(fd, 400, "Bad Request", "bad request line\n");
         fprintf(stderr, "[lan] bad request line\n");
         return;
@@ -902,7 +1030,8 @@ static void server_handle(rt_lan_server *s, int fd) {
     method[sp1 - req] = 0;
     memcpy(target, sp1 + 1, (size_t)(sp2 - (sp1 + 1)));
     target[sp2 - (sp1 + 1)] = 0;
-    snprintf(version, sizeof(version), "%s", sp2 + 1);
+    memcpy(version, sp2 + 1, (size_t)(line_end - (sp2 + 1)));
+    version[line_end - (sp2 + 1)] = 0;
     if (strcmp(method, "GET")) {
         send_simple(fd, 405, "Method Not Allowed", "only GET supported\n");
         fprintf(stderr, "[lan] %s %s -> 405\n", method, target);
@@ -912,6 +1041,28 @@ static void server_handle(rt_lan_server *s, int fd) {
         send_simple(fd, 400, "Bad Request", "bad HTTP version\n");
         fprintf(stderr, "[lan] %s %s -> 400\n", method, target);
         return;
+    }
+    {
+        char got_code[64] = "", want_code[64] = "";
+        int have = request_header_value(req, "X-Pairing-Code", got_code, sizeof(got_code));
+        pthread_mutex_lock(&s->lock);
+        snprintf(want_code, sizeof(want_code), "%s", s->pairing_code);
+        pthread_mutex_unlock(&s->lock);
+        if (!want_code[0] || !have || strcmp(got_code, want_code) != 0) {
+            send_simple(fd, 401, "Unauthorized", "pairing code required\n");
+            fprintf(stderr, "[lan] %s %s -> 401 (pairing code)\n", method, target);
+            return;
+        }
+    }
+    {
+        pthread_mutex_lock(&s->lock);
+        int expired = mono_ms() >= s->session_deadline_ms;
+        pthread_mutex_unlock(&s->lock);
+        if (expired) {
+            send_simple(fd, 503, "Service Unavailable", "LAN session expired\n");
+            fprintf(stderr, "[lan] %s %s -> 503 (session expired)\n", method, target);
+            return;
+        }
     }
     if (!strcmp(target, "/v1/info")) {
         char *json = NULL;
@@ -938,11 +1089,15 @@ static void server_handle(rt_lan_server *s, int fd) {
         return;
     }
     if (!strcmp(target, "/v1/done")) {
-        pthread_mutex_lock(&s->lock);
-        s->session_done = 1;
-        pthread_mutex_unlock(&s->lock);
-        send_simple(fd, 200, "OK", "done\n");
-        fprintf(stderr, "[lan] GET /v1/done -> 200 (transfer complete)\n");
+        // Mark the session done only after the acknowledgement is sent, so
+        // the host UI cannot close the server before the client receives it.
+        int ok = send_simple(fd, 200, "OK", "done\n") == 0;
+        if (ok) {
+            pthread_mutex_lock(&s->lock);
+            s->session_done = 1;
+            pthread_mutex_unlock(&s->lock);
+        }
+        fprintf(stderr, "[lan] GET /v1/done -> %s\n", ok ? "200 (transfer complete)" : "send failed");
         return;
     }
     static const char prefix[] = "/v1/file/";
@@ -1024,9 +1179,9 @@ static void server_handle(rt_lan_server *s, int fd) {
         int ok = 1;
         while (sent < size) {
             pthread_mutex_lock(&s->lock);
-            int stop = s->stopping;
+            int stop = s->stopping || mono_ms() >= s->session_deadline_ms;
             pthread_mutex_unlock(&s->lock);
-            if (stop) { ok = 0; break; }
+            if (stop || mono_ms() >= request_deadline) { ok = 0; break; }
             size_t want = sizeof(buf);
             if ((uint64_t)want > size - sent) want = (size_t)(size - sent);
             ssize_t r = read(file_fd, buf, want);
@@ -1056,6 +1211,7 @@ static void *server_main(void *arg) {
         if (ready <= 0) continue;
         int fd = accept(s->listen_fd, NULL, NULL);
         if (fd < 0) { if (errno == EINTR) continue; continue; }
+        set_nosigpipe(fd);
         struct timeval tv = {5, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1068,10 +1224,10 @@ static void *server_main(void *arg) {
         s->active_fd = fd;
         pthread_mutex_unlock(&s->lock);
         server_handle(s, fd);
-        close(fd);
         pthread_mutex_lock(&s->lock);
-        s->active_fd = -1;
+        if (s->active_fd == fd) s->active_fd = -1;
         pthread_mutex_unlock(&s->lock);
+        close(fd);
     }
     return NULL;
 }
@@ -1082,20 +1238,22 @@ int rt_lan_server_start(rt_lan_server **out, const char *bind_ip, int port, cons
     *out = NULL;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { set_err(err, errsize, "socket: %s", strerror(errno)); return -1; }
+    set_nosigpipe(fd);
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (bind_ip && *bind_ip) {
-        if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
-            set_err(err, errsize, "invalid bind address: %s", bind_ip);
-            close(fd);
-            return -1;
-        }
-    } else {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!bind_ip || !*bind_ip) {
+        set_err(err, errsize, "explicit bind address required");
+        close(fd);
+        return -1;
+    }
+    if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1 || addr.sin_addr.s_addr == htonl(INADDR_ANY)) {
+        set_err(err, errsize, "invalid bind address: %s", bind_ip);
+        close(fd);
+        return -1;
     }
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         set_err(err, errsize, "bind port %d failed: %s", port, strerror(errno));
@@ -1117,6 +1275,7 @@ int rt_lan_server_start(rt_lan_server **out, const char *bind_ip, int port, cons
     if (!s) { set_err(err, errsize, "out of memory"); close(fd); return -1; }
     s->listen_fd = fd;
     s->active_fd = -1;
+    s->session_deadline_ms = mono_ms() + RT_LAN_SESSION_TIMEOUT_MS;
     s->port = ntohs(addr.sin_port);
     s->limits = effective_limits(limits);
     s->root = strdup(root);
@@ -1144,12 +1303,32 @@ int rt_lan_server_port(const rt_lan_server *server) {
     return server ? server->port : 0;
 }
 
+int rt_lan_server_set_pairing_code(rt_lan_server *server, const char *code,
+                                   char *err, size_t errsize) {
+    if (!server || !code || strlen(code) < 4 || strlen(code) >= sizeof(server->pairing_code)) {
+        set_err(err, errsize, "pairing code must be 4-31 characters");
+        return -1;
+    }
+    pthread_mutex_lock(&server->lock);
+    snprintf(server->pairing_code, sizeof(server->pairing_code), "%s", code);
+    pthread_mutex_unlock(&server->lock);
+    return 0;
+}
+
 int rt_lan_server_done(const rt_lan_server *server) {
     if (!server) return 0;
     pthread_mutex_lock((pthread_mutex_t *)&server->lock);
     int done = server->session_done;
     pthread_mutex_unlock((pthread_mutex_t *)&server->lock);
     return done;
+}
+
+int rt_lan_server_expired(const rt_lan_server *server) {
+    if (!server) return 1;
+    pthread_mutex_lock((pthread_mutex_t *)&server->lock);
+    int expired = mono_ms() >= server->session_deadline_ms;
+    pthread_mutex_unlock((pthread_mutex_t *)&server->lock);
+    return expired;
 }
 
 int rt_lan_server_set_manifest(rt_lan_server *server, const rt_lan_manifest *manifest,
@@ -1175,6 +1354,7 @@ int rt_lan_server_set_manifest(rt_lan_server *server, const rt_lan_manifest *man
     free(server->manifest_json);
     server->manifest_json = json;
     server->manifest_len = len;
+    server->session_deadline_ms = mono_ms() + RT_LAN_SESSION_TIMEOUT_MS;
     pthread_mutex_unlock(&server->lock);
     return 0;
 }
@@ -1210,6 +1390,7 @@ typedef struct {
     int status;
     int has_length;
     uint64_t content_length;
+    uint64_t deadline_ms;
 } HttpClient;
 
 static int connect_ipv4(const char *host, int port, int timeout_ms, char *err, size_t errsize) {
@@ -1230,6 +1411,7 @@ static int connect_ipv4(const char *host, int port, int timeout_ms, char *err, s
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) { last_errno = errno; continue; }
+        set_nosigpipe(fd);
         int flags = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
@@ -1275,15 +1457,17 @@ static int connect_ipv4(const char *host, int port, int timeout_ms, char *err, s
 }
 
 static int http_open(const char *host, int port, const char *target, int timeout_ms,
+                     uint64_t request_timeout_ms, const char *pairing_code,
                      HttpClient *c, char *err, size_t errsize) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
+    c->deadline_ms = mono_ms() + request_timeout_ms;
     int fd = connect_ipv4(host, port, timeout_ms, err, errsize);
     if (fd < 0) return -1;
-    char req[RT_LAN_PATH_MAX * 3 + 256];
+    char req[RT_LAN_PATH_MAX * 3 + 384];
     int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
-                     target, host, port);
+                     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nX-Pairing-Code: %s\r\nConnection: close\r\n\r\n",
+                     target, host, port, pairing_code ? pairing_code : "");
     if (n < 0 || n >= (int)sizeof(req) || send_all(fd, req, (size_t)n) < 0) {
         set_err(err, errsize, "failed to send request");
         close(fd);
@@ -1291,8 +1475,13 @@ static int http_open(const char *host, int port, const char *target, int timeout
     }
     size_t used = 0;
     char *head = NULL;
-    while (used < sizeof(c->buf)) {
-        ssize_t r = recv(fd, c->buf + used, sizeof(c->buf) - used, 0);
+    while (used + 1 < sizeof(c->buf)) {
+        if (mono_ms() >= c->deadline_ms) {
+            set_err(err, errsize, "request timed out");
+            close(fd);
+            return -1;
+        }
+        ssize_t r = recv(fd, c->buf + used, sizeof(c->buf) - 1 - used, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
             set_err(err, errsize, "host unreachable: %s",
@@ -1364,6 +1553,10 @@ static int http_open(const char *host, int port, const char *target, int timeout
 }
 
 static ssize_t http_read_body(HttpClient *c, void *out, size_t cap) {
+    if (mono_ms() >= c->deadline_ms) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     if (c->end > c->start) {
         size_t avail = c->end - c->start;
         if (avail > cap) avail = cap;
@@ -1390,7 +1583,10 @@ int rt_lan_client_fetch_info(const char *host, int port, const rt_lan_limits *li
     if (err && errsize) err[0] = 0;
     int timeout = options && options->timeout_ms > 0 ? options->timeout_ms : 5000;
     HttpClient c;
-    if (http_open(host, port, "/v1/info", timeout, &c, err, errsize) < 0) return -1;
+    uint64_t req_timeout = (uint64_t)(timeout > 10000 ? timeout * 4 : 40000);
+    if (req_timeout > RT_LAN_REQUEST_TIMEOUT_MS) req_timeout = RT_LAN_REQUEST_TIMEOUT_MS;
+    if (http_open(host, port, "/v1/info", timeout, req_timeout,
+                  options ? options->pairing_code : NULL, &c, err, errsize) < 0) return -1;
     if (c.status != 200) {
         set_err(err, errsize, "server returned HTTP %d", c.status);
         http_close(&c);
@@ -1532,6 +1728,27 @@ static int write_sidecar_text(const char *root, const char *dir, const char *nam
     return 0;
 }
 
+static void remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d))) {
+                if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+                char child[PATH_MAX];
+                if (snprintf(child, sizeof(child), "%s/%s", path, ent->d_name) < (int)sizeof(child))
+                    remove_tree(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
 static int write_download_metadata(const char *root, const rt_lan_manifest *m,
                                    char *err, size_t errsize) {
     (void)err; (void)errsize;
@@ -1577,6 +1794,7 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
                        char *err, size_t errsize) {
     if (err && errsize) err[0] = 0;
     if (!host || !root || !manifest) { set_err(err, errsize, "invalid sync argument"); return -1; }
+    uint64_t session_deadline = mono_ms() + RT_LAN_SESSION_TIMEOUT_MS;
     rt_lan_limits l = effective_limits(limits);
     rt_lan_client_options def;
     if (!options) { rt_lan_client_options_default(&def); options = &def; }
@@ -1585,9 +1803,7 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
     char root_real[PATH_MAX];
     if (!realpath(root, root_real)) {
         if (errno == ENOENT) {
-            if (mkdir_p_abs(root, err, errsize) < 0) {
-                return -1;
-            }
+            if (mkdir_p_abs(root, err, errsize) < 0) return -1;
             if (!realpath(root, root_real)) {
                 set_err(err, errsize, "overlay folder unavailable: %s", strerror(errno));
                 return -1;
@@ -1602,16 +1818,13 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
         set_err(err, errsize, "overlay path is not a directory");
         return -1;
     }
-
     if (manifest->v != RT_LAN_VERSION) { set_err(err, errsize, "unsupported manifest version"); return -1; }
+
     uint64_t total_size = 0;
     for (size_t i = 0; i < manifest->file_count; ++i) {
         const rt_lan_file *f = &manifest->files[i];
-        if (rt_lan_validate_relpath(f->path, err, errsize) < 0) return -1;
-        if (f->size > l.max_file) {
-            set_err(err, errsize, "file too large: %s", f->path);
-            return -1;
-        }
+        if (rt_lan_path_allowed(f->path, err, errsize) < 0) return -1;
+        if (f->size > l.max_file) { set_err(err, errsize, "file too large: %s", f->path); return -1; }
         if (f->size > l.max_total || total_size > l.max_total - f->size) {
             set_err(err, errsize, "manifest exceeds total size limit");
             return -1;
@@ -1631,12 +1844,17 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
             return -1;
         }
         struct stat st;
-        if (lstat(dest, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size) {
-            char hash[65];
-            if (rt_lan_sha256_file(dest, hash, NULL, NULL, 0) == 0 && !strcmp(hash, f->sha256)) {
-                skip[i] = 1;
-                continue;
+        if (lstat(dest, &st) == 0) {
+            if (S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size) {
+                char hash[65];
+                if (rt_lan_sha256_file(dest, hash, NULL, NULL, 0) == 0 && !strcmp(hash, f->sha256)) {
+                    skip[i] = 1;
+                    continue;
+                }
             }
+            set_err(err, errsize, "destination already exists, refusing to replace: %s", f->path);
+            free(skip);
+            return -1;
         }
         if (needed > UINT64_MAX - f->size) { free(skip); set_err(err, errsize, "total size overflow"); return -1; }
         needed += f->size;
@@ -1655,10 +1873,27 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
         }
     }
 
+    // Download into a private staging folder under the mod root. Nothing is
+    // moved into the game folders until every file has been verified.
+    char staging_parent[PATH_MAX], staging[PATH_MAX];
+    if (snprintf(staging_parent, sizeof(staging_parent), "%s/lan_coop", root_real) >= (int)sizeof(staging_parent) ||
+        snprintf(staging, sizeof(staging), "%s/.staging-XXXXXX", staging_parent) >= (int)sizeof(staging)) {
+        set_err(err, errsize, "staging path too long"); free(skip); return -1;
+    }
+    if (mkdir_p_abs(staging_parent, err, errsize) < 0) { free(skip); return -1; }
+    if (!mkdtemp(staging)) {
+        set_err(err, errsize, "cannot create staging folder: %s", strerror(errno));
+        free(skip); return -1;
+    }
+
     uint64_t completed = 0;
     int result = 0;
     for (size_t i = 0; i < manifest->file_count; ++i) {
         const rt_lan_file *f = &manifest->files[i];
+        if (mono_ms() >= session_deadline) {
+            set_err(err, errsize, "transfer session timed out");
+            result = -1; break;
+        }
         if (options->cancelled && options->cancelled(options->ctx)) {
             set_err(err, errsize, "cancelled");
             result = -2;
@@ -1670,63 +1905,64 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
                 options->progress(options->ctx, f->path, f->size, f->size, completed, total_size, i, manifest->file_count);
             continue;
         }
-        if (ensure_parent_dirs(root_real, f->path, err, errsize) < 0) { result = -1; break; }
-        char dest[PATH_MAX];
-        if (rt_lan_resolve_under_root(root_real, f->path, 1, dest, sizeof(dest), err, errsize) < 0) {
+        if (ensure_parent_dirs(staging, f->path, err, errsize) < 0) { result = -1; break; }
+        char sdest[PATH_MAX];
+        if (snprintf(sdest, sizeof(sdest), "%s/%s", staging, f->path) >= (int)sizeof(sdest)) {
+            set_err(err, errsize, "staging path too long for %s", f->path);
             result = -1; break;
         }
-        char temp[PATH_MAX];
-        int tn = snprintf(temp, sizeof(temp), "%s.lanpart.%ld.%zu", dest, (long)getpid(), i);
-        if (tn < 0 || tn >= (int)sizeof(temp)) {
-            set_err(err, errsize, "temporary path too long for %s", f->path);
-            result = -1; break;
-        }
-        int out_fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        int out_fd = open(sdest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
         if (out_fd < 0) {
-            set_err(err, errsize, "cannot create %s: %s", f->path, strerror(errno));
+            set_err(err, errsize, "cannot create staged %s: %s", f->path, strerror(errno));
             result = -1; break;
         }
         StrBuf target = {0};
         sb_str(&target, "/v1/file/");
         append_url_encoded(&target, f->path);
         if (target.oom) {
-            free(target.data);
-            close(out_fd); unlink(temp);
+            free(target.data); close(out_fd);
             set_err(err, errsize, "out of memory");
             result = -1; break;
         }
         HttpClient c;
-        if (http_open(host, port, target.data, timeout, &c, err, errsize) < 0) {
-            free(target.data);
-            close(out_fd); unlink(temp);
+        if (mono_ms() >= session_deadline) {
+            free(target.data); close(out_fd);
+            set_err(err, errsize, "transfer session timed out");
+            result = -1; break;
+        }
+        if (http_open(host, port, target.data, timeout, RT_LAN_REQUEST_TIMEOUT_MS,
+                      options->pairing_code, &c, err, errsize) < 0) {
+            free(target.data); close(out_fd);
             result = -1; break;
         }
         free(target.data);
         if (c.status != 200) {
             set_err(err, errsize, "download failed for %s: HTTP %d", f->path, c.status);
-            http_close(&c); close(out_fd); unlink(temp);
+            http_close(&c); close(out_fd);
             result = -1; break;
         }
         if (!c.has_length) {
             set_err(err, errsize, "download failed for %s: no Content-Length", f->path);
-            http_close(&c); close(out_fd); unlink(temp);
+            http_close(&c); close(out_fd);
             result = -1; break;
         }
         if (c.content_length != f->size) {
             set_err(err, errsize, "size mismatch for %s: manifest %llu, server %llu",
                     f->path, (unsigned long long)f->size, (unsigned long long)c.content_length);
-            http_close(&c); close(out_fd); unlink(temp);
+            http_close(&c); close(out_fd);
             result = -1; break;
         }
         uint64_t file_done = 0;
         int file_ok = 1;
         unsigned char buf[65536];
         while (file_done < f->size) {
+            if (mono_ms() >= session_deadline) {
+                set_err(err, errsize, "transfer session timed out");
+                result = -1; file_ok = 0; break;
+            }
             if (options->cancelled && options->cancelled(options->ctx)) {
                 set_err(err, errsize, "cancelled");
-                result = -2;
-                file_ok = 0;
-                break;
+                result = -2; file_ok = 0; break;
             }
             size_t want = sizeof(buf);
             if ((uint64_t)want > f->size - file_done) want = (size_t)(f->size - file_done);
@@ -1734,22 +1970,16 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
             if (r < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) set_err(err, errsize, "download timed out for %s", f->path);
                 else set_err(err, errsize, "transfer interrupted for %s: %s", f->path, strerror(errno));
-                result = -1;
-                file_ok = 0;
-                break;
+                result = -1; file_ok = 0; break;
             }
             if (r == 0) {
                 set_err(err, errsize, "incomplete transfer for %s (%llu of %llu bytes)",
                         f->path, (unsigned long long)file_done, (unsigned long long)f->size);
-                result = -1;
-                file_ok = 0;
-                break;
+                result = -1; file_ok = 0; break;
             }
             if (write_all_fd(out_fd, buf, (size_t)r) < 0) {
                 set_err(err, errsize, "cannot write %s: %s", f->path, strerror(errno));
-                result = -1;
-                file_ok = 0;
-                break;
+                result = -1; file_ok = 0; break;
             }
             file_done += (uint64_t)r;
             if (options->progress)
@@ -1759,42 +1989,108 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
         http_close(&c);
         if (close(out_fd) != 0 && file_ok) {
             set_err(err, errsize, "cannot close %s: %s", f->path, strerror(errno));
-            result = -1;
-            file_ok = 0;
+            result = -1; file_ok = 0;
         }
-        if (!file_ok) { unlink(temp); break; }
+        if (!file_ok) break;
         char hash[65];
         uint64_t hash_size = 0;
         char hash_err[128] = "";
-        if (rt_lan_sha256_file(temp, hash, &hash_size, hash_err, sizeof(hash_err)) < 0 || hash_size != f->size) {
+        if (rt_lan_sha256_file(sdest, hash, &hash_size, hash_err, sizeof(hash_err)) < 0 || hash_size != f->size) {
             set_err(err, errsize, "verification failed for %s: %s", f->path, hash_err[0] ? hash_err : "size mismatch");
-            unlink(temp);
             result = -1; break;
         }
         if (strcmp(hash, f->sha256)) {
             set_err(err, errsize, "hash mismatch for %s", f->path);
-            unlink(temp);
-            result = -1; break;
-        }
-        if (rename(temp, dest) != 0) {
-            set_err(err, errsize, "cannot replace %s: %s", f->path, strerror(errno));
-            unlink(temp);
             result = -1; break;
         }
         completed += f->size;
     }
+
+    // Everything verified: install the whole set with hard links (atomic
+    // no-replace) and roll back newly installed files if any link fails.
+    if (result == 0) {
+        char **installed = calloc(manifest->file_count ? manifest->file_count : 1, sizeof(*installed));
+        size_t installed_count = 0;
+        if (!installed) {
+            set_err(err, errsize, "out of memory");
+            result = -1;
+        } else {
+            for (size_t i = 0; i < manifest->file_count && result == 0; ++i) {
+                if (skip[i]) continue;
+                const rt_lan_file *f = &manifest->files[i];
+                if (ensure_parent_dirs(root_real, f->path, err, errsize) < 0) { result = -1; break; }
+                char dest[PATH_MAX], src[PATH_MAX];
+                if (rt_lan_resolve_under_root(root_real, f->path, 1, dest, sizeof(dest), err, errsize) < 0) {
+                    result = -1; break;
+                }
+                if (snprintf(src, sizeof(src), "%s/%s", staging, f->path) >= (int)sizeof(src)) {
+                    set_err(err, errsize, "staging path too long for %s", f->path);
+                    result = -1; break;
+                }
+                struct stat st;
+                if (lstat(dest, &st) == 0) {
+                    set_err(err, errsize, "destination already exists, refusing to replace: %s", f->path);
+                    result = -1; break;
+                }
+                if (link(src, dest) != 0) {
+                    if (errno == EEXIST) set_err(err, errsize, "destination already exists, refusing to replace: %s", f->path);
+                    else set_err(err, errsize, "cannot install %s: %s", f->path, strerror(errno));
+                    result = -1; break;
+                }
+                installed[installed_count] = strdup(dest);
+                if (!installed[installed_count]) {
+                    unlink(dest);
+                    set_err(err, errsize, "out of memory");
+                    result = -1; break;
+                }
+                ++installed_count;
+            }
+            if (result != 0) {
+                for (size_t i = 0; i < installed_count; ++i) unlink(installed[i]);
+            }
+            for (size_t i = 0; i < installed_count; ++i) free(installed[i]);
+            free(installed);
+        }
+    }
+    remove_tree(staging);
     free(skip);
+
     if (result == 0) {
         // Remember downloaded maps as Workshop/local maps with their pack and
         // title so the client can host them later from its own map list.
         char meta_err[256] = "";
         if (write_download_metadata(root_real, manifest, meta_err, sizeof(meta_err)) < 0)
             fprintf(stderr, "[lan] map metadata: %s\n", meta_err);
-        // Best-effort notification so the host can close its HTTP server once
-        // the client has the full map set.
+        rt_paths_invalidate();
+        // Completion is only confirmed once the host acknowledges /v1/done.
         HttpClient done;
-        if (http_open(host, port, "/v1/done", timeout, &done, NULL, 0) == 0)
+        char derr[160] = "";
+        if (http_open(host, port, "/v1/done", timeout, RT_LAN_REQUEST_TIMEOUT_MS,
+                      options->pairing_code, &done, derr, sizeof(derr)) < 0) {
+            set_err(err, errsize, "host did not confirm completion: %s", derr[0] ? derr : "connection failed");
+            result = -1;
+        } else {
+            if (done.status != 200) {
+                set_err(err, errsize, "host did not confirm completion: HTTP %d", done.status);
+                result = -1;
+            } else if (!done.has_length || done.content_length > 64) {
+                set_err(err, errsize, "host sent an invalid completion reply");
+                result = -1;
+            } else {
+                size_t want = (size_t)done.content_length, got = 0;
+                char ack[65];
+                while (got < want) {
+                    ssize_t r = http_read_body(&done, ack + got, want - got);
+                    if (r <= 0) { set_err(err, errsize, "host closed before confirming completion"); result = -1; break; }
+                    got += (size_t)r;
+                }
+                if (result == 0 && (want != 5 || memcmp(ack, "done\n", 5))) {
+                    set_err(err, errsize, "unexpected completion acknowledgement");
+                    result = -1;
+                }
+            }
             http_close(&done);
+        }
     }
     return result;
 }

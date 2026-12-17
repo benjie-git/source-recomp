@@ -47,6 +47,8 @@ static void read_launch_file(const char *bundle) {
 // joueur (<jeu>-userdata) restent sauvegardées. Attribut posé sur le dossier
 // (il vaut pour son contenu), seulement s'il manque : coût d'un stat par dossier.
 static void exclude_from_backup(const char *documents) {
+    const rt_ios_game *game = rt_ios_current_game();
+    if (!game) return;
     static const char *const folders[] = {"game", "prep", "linux"};
     char done[64] = "", already[64] = "";
     for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); ++i) {
@@ -71,7 +73,7 @@ static void exclude_from_backup(const char *documents) {
     }
     if (done[0] || already[0])
         fprintf(stderr, "[ios] sauvegarde iCloud : exclus %s%s%s%s, %s gardé\n", done,
-                done[0] && already[0] ? " ; " : "", already[0] ? "déjà exclus " : "", already, rt_ios_current_game()->profile->userdata);
+                done[0] && already[0] ? " ; " : "", already[0] ? "déjà exclus " : "", already, game->profile->userdata);
 }
 
 int main(int argc, char **argv) {
@@ -103,6 +105,10 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "[ios] réglages : %s\n", applied ? settings : "aucun modifié");
     const rt_ios_game *game = rt_ios_current_game();
+    if (!game) {
+        fprintf(stderr, "[ios] jeu inconnu dans P2Game : arrêt\n");
+        return 2;
+    }
     fprintf(stderr, "[ios] jeu : %s (mod %s, %s)\n", game->profile->name, game->profile->mod, game->profile->userdata);
     // Tapes au dos coupées par défaut dans HL2 (game_ios.c) ; P2_BACKTAP=1 les rend.
     if (!game->back_taps) setenv("P2_BACKTAP", "0", 0);

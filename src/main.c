@@ -68,7 +68,6 @@ int main(int argc, char **argv) {
     int map_tool = !strcmp(program_name, "vbsp_linux") || !strcmp(program_name, "vvis_dll.so") || !strcmp(program_name, "vrad_dll.so");
     rt_paths_set_program(program_name);
     if (linux && user && rt_paths_init(game, linux, user)) { perror("game paths"); return 2; }
-    if (linux && user) rt_paths_install_client_dll_stub(rt_game_profile_current()->mod);
     if (rt_validate_game_data(program_name, game, stderr)) return 2;
     if (check_data) return 0;
     if (rt_init() || rt_load_images(images) || rt_map(0x70000000, 0x800000)) {

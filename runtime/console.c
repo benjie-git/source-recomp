@@ -40,18 +40,48 @@ void rt_console_clear(void) {
     pthread_mutex_unlock(&queue_lock);
 }
 
+int rt_console_cancel_command(const char *name) {
+    if (!name || !*name) return 0;
+    size_t nlen = strlen(name);
+    int removed = 0;
+    pthread_mutex_lock(&queue_lock);
+    ConsoleItem **pp = &head;
+    ConsoleItem *prev = NULL;
+    while (*pp) {
+        ConsoleItem *item = *pp;
+        const char *line = item->line;
+        while (*line == ' ' || *line == '\t') ++line;
+        int match = !strncmp(line, name, nlen) &&
+                    (line[nlen] == 0 || line[nlen] == ' ' || line[nlen] == '\t');
+        if (match) {
+            *pp = item->next;
+            if (tail == item) tail = prev;
+            free(item);
+            --queued;
+            ++removed;
+        } else {
+            prev = item;
+            pp = &item->next;
+        }
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return removed;
+}
+
 int rt_console_queue_command(const char *name, const char *arg) {
     if (!name) return 0;
     while (*name == ' ' || *name == '\t') ++name;
     size_t name_len = 0;
     while (name[name_len] && name[name_len] != ' ' && name[name_len] != '\t') ++name_len;
     if (!name_len) return 0;
-    if (arg && !*arg) arg = NULL;
-    int n = snprintf(NULL, 0, "%.*s%s%s", (int)name_len, name, arg ? " " : "", arg ? arg : "");
+    // An explicitly empty argument is sent as "" so ConVars like sv_password
+    // can be cleared; NULL still means no argument at all.
+    const char *arg_text = arg ? (*arg ? arg : "\"\"") : NULL;
+    int n = snprintf(NULL, 0, "%.*s%s%s", (int)name_len, name, arg_text ? " " : "", arg_text ? arg_text : "");
     if (n <= 0 || n >= CONSOLE_LINE_MAX) return 0;
     ConsoleItem *item = calloc(1, sizeof(*item));
     if (!item) return 0;
-    snprintf(item->line, sizeof(item->line), "%.*s%s%s", (int)name_len, name, arg ? " " : "", arg ? arg : "");
+    snprintf(item->line, sizeof(item->line), "%.*s%s%s", (int)name_len, name, arg_text ? " " : "", arg_text ? arg_text : "");
     for (char *p = item->line; *p; ++p)
         if (*p == '\n' || *p == '\r') { free(item); return 0; }
     pthread_mutex_lock(&queue_lock);
@@ -81,7 +111,7 @@ static int pop_line(char *line, size_t size) {
 }
 
 // ---- ICvar / ConCommand helpers ------------------------------------------
-static uint32_t icvar;            // 0: not looked up; 1: unavailable
+static uint32_t icvar;            // 0: not looked up yet (retry on next call)
 
 static uint32_t guest_text(const char *text) {
     uint32_t address = rt_alloc((uint32_t)strlen(text) + 1);
@@ -93,15 +123,17 @@ static int plausible(uint32_t address) { return address >= 0x10000 && address < 
 uint32_t rt_console_icvar(CPU *c) {
     if (!icvar) {
         const rt_game_profile *profile = rt_game_profile_current();
+        if (!profile) return 0;
         const GuestModule *vstdlib = rt_find_module("libvstdlib.so");
         uint32_t create = vstdlib ? rt_module_symbol(vstdlib, "CreateInterface") : 0;
         uint32_t text = create ? guest_text(profile->cvar_interface) : 0;
         uint32_t args[2] = {text, 0};
         icvar = text ? rt_invoke(c, create, args, 2) : 0;
         rt_free(text);
-        if (!icvar) icvar = 1;
+        // Do not cache failure: libvstdlib may not be loaded yet on an early
+        // call, and the interface becomes available once the engine starts.
     }
-    return icvar == 1 ? 0 : icvar;
+    return icvar;
 }
 
 uint32_t rt_console_find_convar(CPU *c, const char *name) {
@@ -111,6 +143,7 @@ uint32_t rt_console_find_convar(CPU *c, const char *name) {
     if (!text) return 0;
     uint32_t args[2] = {cv, text};
     const rt_game_profile *profile = rt_game_profile_current();
+    if (!profile) { rt_free(text); return 0; }
     uint32_t base = rt_invoke(c, R32(R32(cv) + profile->find_command_base * 4), args, 2);
     rt_free(text);
     if (!plausible(base) || !plausible(R32(base + 12)) || strcmp(GPTR(R32(base + 12)), name) ||
@@ -154,6 +187,7 @@ int rt_console_execute(CPU *c, const char *line) {
     if (!text) return 0;
     uint32_t args[2] = {cv, text};
     const rt_game_profile *profile = rt_game_profile_current();
+    if (!profile) { rt_free(text); return 0; }
     uint32_t base = rt_invoke(c, R32(R32(cv) + profile->find_command_base * 4), args, 2);
     rt_free(text);
     if (!plausible(base) || !plausible(R32(base + 12)) || strcmp(GPTR(R32(base + 12)), name)) {
@@ -167,9 +201,20 @@ int rt_console_execute(CPU *c, const char *line) {
             fprintf(stderr, "[console] convar %s: missing value\n", name);
             return 0;
         }
+        char unquoted[CONSOLE_LINE_MAX];
+        if (value[0] == '"') {
+            size_t vlen = strlen(value);
+            if (vlen >= 2 && value[vlen - 1] == '"') {
+                memcpy(unquoted, value + 1, vlen - 2);
+                unquoted[vlen - 2] = 0;
+                value = unquoted;
+            }
+        }
         fprintf(stderr, "[console] convar %s %s\n", name, value);
         if (!plausible(R32(base + 28))) return 0;
-        return rt_console_set_convar(c, base, value);
+        int set_ok = rt_console_set_convar(c, base, value);
+        if (!set_ok) fprintf(stderr, "[console] convar %s failed to set\n", name);
+        return set_ok;
     }
     uint32_t callback = R32(base + 24);
     uint8_t bits = *(uint8_t *)GPTR(base + 32);

@@ -58,13 +58,13 @@ static NSDictionary<NSString *, NSString *> *steam_subscribed_folder_ids(void) {
     uint32_t (*subs)(void *, uint64_t *, uint32_t) = (uint32_t (*)(void *, uint64_t *, uint32_t))dlsym(h, "SteamAPI_ISteamUGC_GetSubscribedItems");
     bool (*install)(void *, uint64_t, uint64_t *, char *, uint32_t, uint32_t *) =
         (bool (*)(void *, uint64_t, uint64_t *, char *, uint32_t, uint32_t *))dlsym(h, "SteamAPI_ISteamUGC_GetItemInstallInfo");
-    if (!SteamUGC || !num_subs || !subs || !install) return map;
+    if (!SteamUGC || !num_subs || !subs || !install) { dlclose(h); return map; }
     void *ugc = SteamUGC();
-    if (!ugc) return map;
+    if (!ugc) { dlclose(h); return map; }
     uint32_t n = num_subs(ugc);
-    if (!n) return map;
+    if (!n) { dlclose(h); return map; }
     uint64_t *ids = calloc(n, sizeof(*ids));
-    if (!ids) return map;
+    if (!ids) { dlclose(h); return map; }
     uint32_t got = subs(ugc, ids, n);
     int logged = 0;
     for (uint32_t i = 0; i < got; ++i) {
@@ -80,6 +80,7 @@ static NSDictionary<NSString *, NSString *> *steam_subscribed_folder_ids(void) {
         }
     }
     free(ids);
+    dlclose(h);
     return map;
 }
 
@@ -92,6 +93,28 @@ static NSString *host_name(void) {
 static NSString *txt_value(NSDictionary<NSString *, NSData *> *txt, NSString *key) {
     NSData *d = txt[key];
     return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+}
+
+// The map table's checkbox is purely visual: row clicks are handled by the
+// NSTableView action so clicking anywhere in a row toggles the checkmark.
+@interface P2ClickThroughButton : NSButton
+@end
+@implementation P2ClickThroughButton
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+static const NSUInteger LAN_PAIRING_LENGTH = 4;
+
+static NSString *pairing_digits(NSString *text) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < text.length && out.length < LAN_PAIRING_LENGTH; ++i) {
+        unichar c = [text characterAtIndex:i];
+        if (c >= '0' && c <= '9') [out appendFormat:@"%C", c];
+    }
+    return out;
 }
 
 static int address_score(uint32_t ip) {
@@ -140,6 +163,58 @@ static int host_udp_ready(const char *host, int port) {
     return ready;
 }
 
+// Parsed A2S_INFO player count of the host's listen server. Used to close the
+// LAN window once the joining player has finished loading and connected.
+static int host_udp_players(const char *host, int port) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { freeaddrinfo(res); return -1; }
+    struct timeval tv = {0, 50000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr = ((const struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    static const unsigned char query[] = {
+        0xff, 0xff, 0xff, 0xff, 'T', 'S', 'o', 'u', 'r', 'c', 'e', ' ',
+        'E', 'n', 'g', 'i', 'n', 'e', ' ', 'Q', 'u', 'e', 'r', 'y', 0
+    };
+    unsigned char reply[512];
+    sendto(fd, query, sizeof(query), 0, (const struct sockaddr *)&addr, sizeof(addr));
+    ssize_t n = recv(fd, reply, sizeof(reply), 0);
+    if (n >= 9 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff && reply[4] == 'A') {
+        unsigned char challenged[sizeof(query) + 4];
+        memcpy(challenged, query, sizeof(query));
+        memcpy(challenged + sizeof(query), reply + 5, 4);
+        sendto(fd, challenged, sizeof(challenged), 0, (const struct sockaddr *)&addr, sizeof(addr));
+        n = recv(fd, reply, sizeof(reply), 0);
+    }
+    int players = -1;
+    if (n >= 5 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff &&
+        reply[4] == 'I') {
+        size_t p = 6; // header + 'I' + protocol
+        int strings = 0;
+        while (strings < 4 && p < (size_t)n) {
+            while (p < (size_t)n && reply[p]) ++p;
+            if (p >= (size_t)n) break;
+            ++p;
+            ++strings;
+        }
+        if (strings == 4 && p + 3 <= (size_t)n) {
+            p += 2; // server id (short)
+            players = reply[p];
+        }
+    }
+    close(fd);
+    return players;
+}
+
 @interface P2MacJoinEntry : NSObject
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *address;
@@ -157,6 +232,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic) BOOL infoFetching;
 @property (nonatomic) int infoAttempts;
 @property (nonatomic) BOOL builtinHost;   // hosted from TXT record, no HTTP server
+@property (nonatomic) BOOL needsPairingCode;  // /v1/info answered HTTP 401 without a valid code
 @end
 @implementation P2MacJoinEntry
 @end
@@ -169,7 +245,7 @@ static int host_udp_ready(const char *host, int port) {
 @end
 
 @interface P2MacLanManager : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSNetServiceDelegate,
-                                      NSNetServiceBrowserDelegate, NSTabViewDelegate, NSWindowDelegate> {
+                                      NSNetServiceBrowserDelegate, NSTabViewDelegate, NSWindowDelegate, NSTextFieldDelegate> {
 @public
     _Atomic int _joinActive;
     _Atomic int _joinCancel;
@@ -184,6 +260,9 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSScrollView *scroll;
 @property (nonatomic, strong) NSTextField *summaryLabel;
 @property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSView *hostTopRow;
+@property (nonatomic, strong) NSView *hostCodeContainer;
+@property (nonatomic, strong) NSTextField *hostCodeLabel;
 @property (nonatomic, strong) NSButton *hostButton;
 @property (nonatomic, strong) NSButton *stopButton;
 @property (nonatomic, strong) NSSegmentedControl *mapTabs;
@@ -191,13 +270,20 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSButton *importButton;
 @property (nonatomic, strong) NSNetService *service;
 @property (nonatomic, copy) NSString *publishedHostName;
+@property (nonatomic, copy) NSString *pairingCode;
 @property (nonatomic, strong) NSString *localIP;
 @property (nonatomic) BOOL panelFromF8;
+@property (nonatomic) BOOL suppressJoinSelectionFocus;
 @property (nonatomic) BOOL hosting;
+@property (nonatomic) BOOL preparingHost;
 @property (nonatomic) BOOL waitingForClient;
+@property (nonatomic) BOOL waitingForJoinerConnect;
+@property (nonatomic) NSTimeInterval nextConnectCheck;
 @property (nonatomic, copy) NSString *pendingMapName;
 @property (nonatomic, copy) NSString *pendingMapDisplay;
 @property (nonatomic) BOOL pendingMapIsBuiltin;
+@property (nonatomic) BOOL hostedMapStarted;
+@property (nonatomic, copy) NSString *lastQueueError;
 @property (nonatomic) int httpPort;
 @property (nonatomic) rt_lan_server *server;
 @property (nonatomic) rt_lan_manifest manifest;
@@ -211,6 +297,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic, strong) NSTableView *joinTable;
 @property (nonatomic, strong) NSScrollView *joinScroll;
 @property (nonatomic, strong) NSButton *joinBrowseButton;
+@property (nonatomic, strong) NSTextField *joinPairingField;
 @property (nonatomic, strong) NSTextField *joinDetailLabel;
 @property (nonatomic, strong) NSTextField *joinStatusLabel;
 @property (nonatomic, strong) NSProgressIndicator *joinProgress;
@@ -224,6 +311,7 @@ static int host_udp_ready(const char *host, int port) {
 @property (nonatomic) NSTimeInterval browseStartedAt;
 @property (nonatomic) NSTimeInterval nextBrowseAttempt;
 @property (nonatomic) NSUInteger joinGeneration;
+@property (nonatomic) NSUInteger refreshGeneration;
 // SDL pumps AppKit events with nextEventMatchingMask without running the main
 // run loop/dispatch queue, so background work posts UI blocks here and -tick
 // drains them on the game thread.
@@ -253,11 +341,13 @@ static int host_udp_ready(const char *host, int port) {
 
 - (NSString *)computeModRoot {
     const rt_game_profile *profile = rt_game_profile_current();
+    if (!profile) return nil;
     const char *user = rt_user_root();
     if (user && *user)
         return [NSString stringWithFormat:@"%s/%s", user, profile->mod];
+    if (!profile->app_name) return nil;
     return [NSHomeDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"Library/Application Support/Portal 2 Natif/userdata/%s", profile->mod]];
+            [NSString stringWithFormat:@"Library/Application Support/%s/userdata/%s", profile->app_name, profile->mod]];
 }
 
 - (void)enqueueMain:(dispatch_block_t)block {
@@ -266,6 +356,24 @@ static int host_udp_ready(const char *host, int port) {
     @synchronized(self) {
         [self.pendingMain addObject:copied];
     }
+}
+
+- (BOOL)queueConsoleCommand:(const char *)name arg:(const char *)arg {
+    if (rt_console_queue_command(name, arg)) return YES;
+    fprintf(stderr, "[lan] console queue failed: %s\n", name);
+    self.lastQueueError = [NSString stringWithFormat:@"Could not queue console command: %s", name];
+    return NO;
+}
+
+- (BOOL)restoreHostCvars {
+    BOOL ok = YES;
+    ok &= [self queueConsoleCommand:"sv_lan" arg:"0"];
+    ok &= [self queueConsoleCommand:"sv_allowdownload" arg:"1"];
+    ok &= [self queueConsoleCommand:"sv_password" arg:""];
+    ok &= [self queueConsoleCommand:"sv_cheats" arg:"0"];
+    ok &= [self queueConsoleCommand:"mp_wait_for_other_player_notconnecting_timeout" arg:"10"];
+    ok &= [self queueConsoleCommand:"mp_wait_for_other_player_timeout" arg:"10"];
+    return ok;
 }
 
 - (void)scheduleAfter:(NSTimeInterval)delay block:(dispatch_block_t)block {
@@ -402,6 +510,7 @@ static int host_udp_ready(const char *host, int port) {
     [top addArrangedSubview:self.importButton];
     [root addArrangedSubview:top];
     [top.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
+    self.hostTopRow = top;
 
     self.table = [[NSTableView alloc] initWithFrame:NSZeroRect];
     struct { NSString *ident, *title; CGFloat width; } cols[] = {
@@ -419,6 +528,8 @@ static int host_udp_ready(const char *host, int port) {
     self.table.usesAlternatingRowBackgroundColors = YES;
     self.table.dataSource = self;
     self.table.delegate = self;
+    self.table.target = self;
+    self.table.action = @selector(tableRowClicked:);
     self.table.allowsMultipleSelection = NO;
     self.scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     self.scroll.documentView = self.table;
@@ -429,6 +540,34 @@ static int host_udp_ready(const char *host, int port) {
     [self.scroll.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
     [self.scroll.heightAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
     [self.scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+
+    // While hosting, the map chooser is replaced by a large centered pairing
+    // code that the joining device types in.
+    NSView *codeBox = [[NSView alloc] init];
+    codeBox.translatesAutoresizingMaskIntoConstraints = NO;
+    codeBox.hidden = YES;
+    NSTextField *codeCaption = [NSTextField labelWithString:@"Pairing code"];
+    codeCaption.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    codeCaption.textColor = NSColor.secondaryLabelColor;
+    codeCaption.alignment = NSTextAlignmentCenter;
+    codeCaption.translatesAutoresizingMaskIntoConstraints = NO;
+    self.hostCodeLabel = [NSTextField labelWithString:@""];
+    self.hostCodeLabel.font = [NSFont monospacedDigitSystemFontOfSize:56 weight:NSFontWeightBold];
+    self.hostCodeLabel.alignment = NSTextAlignmentCenter;
+    self.hostCodeLabel.selectable = YES;
+    self.hostCodeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [codeBox addSubview:codeCaption];
+    [codeBox addSubview:self.hostCodeLabel];
+    [root addArrangedSubview:codeBox];
+    self.hostCodeContainer = codeBox;
+    [NSLayoutConstraint activateConstraints:@[
+        [codeBox.heightAnchor constraintEqualToConstant:200],
+        [codeBox.widthAnchor constraintEqualToAnchor:root.widthAnchor],
+        [codeCaption.centerXAnchor constraintEqualToAnchor:codeBox.centerXAnchor],
+        [codeCaption.topAnchor constraintEqualToAnchor:codeBox.topAnchor constant:16],
+        [self.hostCodeLabel.centerXAnchor constraintEqualToAnchor:codeBox.centerXAnchor],
+        [self.hostCodeLabel.centerYAnchor constraintEqualToAnchor:codeBox.centerYAnchor constant:10],
+    ]];
 
     self.summaryLabel = [NSTextField labelWithString:@"Offered: 0 maps, 0 MB"];
     [root addArrangedSubview:self.summaryLabel];
@@ -497,6 +636,8 @@ static int host_udp_ready(const char *host, int port) {
     self.joinTable.usesAlternatingRowBackgroundColors = YES;
     self.joinTable.dataSource = self;
     self.joinTable.delegate = self;
+    self.joinTable.target = self;
+    self.joinTable.action = @selector(joinTableClicked:);
     self.joinTable.allowsMultipleSelection = NO;
     self.joinScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     self.joinScroll.documentView = self.joinTable;
@@ -507,6 +648,18 @@ static int host_udp_ready(const char *host, int port) {
     [self.joinScroll.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
     [self.joinScroll.heightAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
     [self.joinScroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+
+    NSStackView *codeRow = [[NSStackView alloc] init];
+    codeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    codeRow.spacing = 8;
+    NSTextField *codeLabel = [NSTextField labelWithString:@"Pairing code:"];
+    self.joinPairingField = [NSTextField textFieldWithString:@""];
+    self.joinPairingField.placeholderString = @"Code shown on host";
+    [self.joinPairingField.widthAnchor constraintEqualToConstant:180].active = YES;
+    self.joinPairingField.delegate = self;
+    [codeRow addArrangedSubview:codeLabel];
+    [codeRow addArrangedSubview:self.joinPairingField];
+    [root addArrangedSubview:codeRow];
 
     self.joinDetailLabel = [NSTextField wrappingLabelWithString:@"Select a nearby game."];
     self.joinDetailLabel.selectable = YES;
@@ -661,46 +814,60 @@ static BOOL is_workshop_pack_id(NSString *s) {
 
 - (void)refreshLibrary {
     self.modRoot = [self computeModRoot];
-    char workshop[1024] = "";
-    rt_lan_default_workshop_root(workshop, sizeof(workshop));
+    NSString *modRoot = self.modRoot;
     BOOL builtinTab = self.mapTabs.selectedSegment == 0;
-    rt_lan_scan_options opt = {
-        .mod_root = self.modRoot.UTF8String,
-        .workshop_root = builtinTab ? NULL : (workshop[0] ? workshop : NULL),
-        .show_all = 0,
-        .include_builtin = builtinTab ? 1 : 0,
-        .builtin_only = builtinTab ? 1 : 0,
-    };
-    rt_lan_library next;
-    char err[256] = "";
-    unsigned saved = rt_guest_suspend();
-    int rc = rt_lan_library_scan(&next, &opt, err, sizeof(err));
-    rt_guest_resume(saved);
-    if (rc < 0) {
-        [self showError:@"Map scan failed" message:[NSString stringWithUTF8String:err]];
-        return;
-    }
-    rt_lan_library_free(&_library);
-    self.library = next;
-    ++self.titleRequestGeneration;
-    [self loadWorkshopTitles];
-    [self.checked removeAllObjects];
-    for (size_t i = 0; i < self.library.count; ++i)
-        [self.checked addObject:@(0)];   // all unchecked: pick only the level(s) to host
-    NSDictionary<NSString *, NSString *> *folderIds = steam_subscribed_folder_ids();
-    if (folderIds.count) {
-        for (size_t i = 0; i < self.library.count; ++i) {
-            rt_lan_map *m = &self.library.maps[i];
-            if (m->workshop_id[0]) continue;
-            NSString *key = [NSString stringWithUTF8String:m->pack];
-            NSString *fid = folderIds[key];
-            if (fid.length)
-                snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", fid.UTF8String);
-        }
-    }
-    [self.table reloadData];
-    [self updateSummary];
-    [self fetchWorkshopTitles];
+    NSUInteger generation = ++self.refreshGeneration;
+    __weak P2MacLanManager *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        P2MacLanManager *strong = weakSelf;
+        if (!strong) return;
+        char workshop[1024] = "";
+        rt_lan_default_workshop_root(workshop, sizeof(workshop));
+        rt_lan_scan_options opt = {
+            .mod_root = modRoot.UTF8String,
+            .workshop_root = builtinTab ? NULL : (workshop[0] ? workshop : NULL),
+            .show_all = 0,
+            .include_builtin = builtinTab ? 1 : 0,
+            .builtin_only = builtinTab ? 1 : 0,
+        };
+        __block rt_lan_library next;
+        char err[256] = "";
+        int rc = rt_lan_library_scan(&next, &opt, err, sizeof(err));
+        NSString *errorText = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
+        [strong enqueueMain:^{
+            P2MacLanManager *v = weakSelf;
+            if (!v) { if (rc == 0) rt_lan_library_free(&next); return; }
+            if (v.refreshGeneration != generation) {
+                if (rc == 0) rt_lan_library_free(&next);
+                return;
+            }
+            if (rc < 0) {
+                [v showError:@"Map scan failed" message:errorText];
+                return;
+            }
+            rt_lan_library_free(&_library);
+            v.library = next;
+            ++v.titleRequestGeneration;
+            [v loadWorkshopTitles];
+            [v.checked removeAllObjects];
+            for (size_t i = 0; i < v.library.count; ++i)
+                [v.checked addObject:@(0)];   // all unchecked: pick only the level(s) to host
+            NSDictionary<NSString *, NSString *> *folderIds = steam_subscribed_folder_ids();
+            if (folderIds.count) {
+                for (size_t i = 0; i < v.library.count; ++i) {
+                    rt_lan_map *m = &v.library.maps[i];
+                    if (m->workshop_id[0]) continue;
+                    NSString *key = [NSString stringWithUTF8String:m->pack];
+                    NSString *fid = folderIds[key];
+                    if (fid.length)
+                        snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", fid.UTF8String);
+                }
+            }
+            [v.table reloadData];
+            [v updateSummary];
+            [v fetchWorkshopTitles];
+        }];
+    });
 }
 
 - (void)updateSummary {
@@ -717,6 +884,16 @@ static BOOL is_workshop_pack_id(NSString *s) {
     self.hostButton.enabled = canHost;
     self.stopButton.hidden = !self.hosting;
     self.hostButton.hidden = self.hosting;
+    BOOL hosting = self.hosting != NO;
+    self.hostTopRow.hidden = hosting;
+    self.scroll.hidden = hosting;
+    self.summaryLabel.hidden = hosting;
+    self.hostCodeContainer.hidden = !hosting;
+    self.hostCodeLabel.stringValue = hosting ? (self.pairingCode ?: @"") : @"";
+    self.mapTabs.enabled = !hosting;
+    self.refreshButton.enabled = !hosting;
+    self.importButton.enabled = !hosting;
+    self.table.enabled = !hosting;
 }
 
 - (void)showError:(NSString *)title message:(NSString *)message {
@@ -744,6 +921,7 @@ static void set_host_error(NSString *title, NSString *message) {
 }
 
 - (void)hidePanel {
+    if (self.hosting) [self stopHosting];
     if (self.panel.isVisible) [self.panel orderOut:nil];
     [self focusGameWindow];
     [self stopBrowsing];
@@ -759,6 +937,13 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *want = [self computeModRoot];
     if (!self.modRoot || ![self.modRoot isEqualToString:want] || self.checked.count != self.library.count)
         [self refreshLibrary];
+    // Clear hosts from a previous session when reopening the LAN window.
+    [self stopBrowsing];
+    [self.joinEntries removeAllObjects];
+    [self.joinServices removeAllObjects];
+    self.selectedJoinEntry = nil;
+    [self.joinTable reloadData];
+    [self updateJoinDetail];
     [self updateSummary];
     [self.panel makeKeyAndOrderFront:nil];
     self.overlayButton.hidden = YES;
@@ -783,38 +968,53 @@ static void set_host_error(NSString *title, NSString *message) {
     if ([open runModal] != NSModalResponseOK) return;
     NSURL *url = open.URL;
     if (!url) return;
+    NSString *path = [url.path copy];
     NSString *modRoot = [self computeModRoot];
     BOOL isDir = NO;
-    [[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&isDir];
-    char err[256] = "";
-    char name[128] = "";
-    int rc;
-    if (isDir) rc = rt_lan_library_import_folder(modRoot.UTF8String, url.path.UTF8String, name, sizeof(name), err, sizeof(err));
-    else rc = rt_lan_library_import_bsp(modRoot.UTF8String, url.path.UTF8String, name, sizeof(name), err, sizeof(err));
-    if (rc < 0) {
-        [self showError:@"Import failed" message:[NSString stringWithUTF8String:err]];
-        return;
-    }
-    // Imported maps are listed in the Workshop/local tab.
-    self.mapTabs.selectedSegment = 1;
-    [self refreshLibrary];
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"Imported %s.", name];
+    [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+    __weak P2MacLanManager *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        P2MacLanManager *strong = weakSelf;
+        if (!strong) return;
+        char err[256] = "";
+        char name[128] = "";
+        int rc;
+        if (isDir) rc = rt_lan_library_import_folder(modRoot.UTF8String, path.UTF8String, name, sizeof(name), err, sizeof(err));
+        else rc = rt_lan_library_import_bsp(modRoot.UTF8String, path.UTF8String, name, sizeof(name), err, sizeof(err));
+        NSString *errorText = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
+        NSString *imported = rc >= 0 ? [NSString stringWithUTF8String:name] : nil;
+        [strong enqueueMain:^{
+            P2MacLanManager *v = weakSelf;
+            if (!v) return;
+            if (rc < 0) {
+                [v showError:@"Import failed" message:errorText];
+                return;
+            }
+            // Imported maps are listed in the Workshop/local tab.
+            v.mapTabs.selectedSegment = 1;
+            [v refreshLibrary];
+            v.statusLabel.stringValue = [NSString stringWithFormat:@"Imported %@.", imported];
+        }];
+    });
 }
 
-- (void)toggleRow:(NSButton *)sender {
-    NSInteger row = sender.tag;
+- (void)tableRowClicked:(id)sender {
+    (void)sender;
+    NSInteger row = self.table.clickedRow;
+    if (row < 0) return;
+    [self toggleRowAtIndex:row];
+}
+
+- (void)toggleRowAtIndex:(NSInteger)row {
     if (row < 0 || (NSUInteger)row >= self.library.count || (NSUInteger)row >= self.checked.count) return;
-    BOOL on = sender.state == NSControlStateValueOn;
+    BOOL on = ![self.checked[row] boolValue];
     if (!self.library.maps[row].co_op && on) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Not a co-op map";
         alert.informativeText = @"This map has no info_coop_spawn entities; it may not have co-op spawns or rules. Host it anyway?";
         [alert addButtonWithTitle:@"Host anyway"];
         [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) {
-            sender.state = NSControlStateValueOff;
-            return;
-        }
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
     }
     // Toggle only the clicked map; packs can be large and users may want to
     // offer just one level from a Workshop/campaign pack.
@@ -825,7 +1025,7 @@ static void set_host_error(NSString *title, NSString *message) {
 
 - (void)hostClicked:(id)sender {
     (void)sender;
-    if (self.hosting) return;
+    if (self.hosting || self.preparingHost) return;
     size_t count = 0;
     for (NSNumber *n in self.checked) if (n.boolValue) ++count;
     if (!count) {
@@ -845,13 +1045,8 @@ static void set_host_error(NSString *title, NSString *message) {
     size_t at = 0;
     for (size_t i = 0; i < self.library.count && i < self.checked.count; ++i)
         if (self.checked[i].boolValue) selected[at++] = self.library.maps[i];
-    rt_lan_limits limits;
-    rt_lan_default_limits(&limits);
-    char err[256] = "";
-    rt_lan_manifest manifest;
-    rt_lan_manifest_init(&manifest);
-    snprintf(manifest.game, sizeof(manifest.game), "%s", rt_game_profile_current()->name);
-    snprintf(manifest.mod, sizeof(manifest.mod), "%s", rt_game_profile_current()->mod);
+    count = at;
+    if (!count) { free(selected); return; }
     // Carry any Steam-fetched Workshop display titles into the manifest so
     // clients without Steam (iOS) can save the map under its Workshop name.
     for (size_t i = 0; i < count; ++i) {
@@ -860,138 +1055,223 @@ static void set_host_error(NSString *title, NSString *message) {
         NSString *title = self.workshopTitles[key];
         if (title.length) snprintf(selected[i].title, sizeof(selected[i].title), "%s", title.UTF8String);
     }
-    char mapName[128] = "";
-    snprintf(mapName, sizeof(mapName), "%s", selected[0].name);
+    char host_map_name[128];
+    rt_lan_library_host_map_name(&selected[0], host_map_name, sizeof(host_map_name));
+    NSString *mapName = [NSString stringWithUTF8String:selected[0].name];
+    NSString *hostMapName = [NSString stringWithUTF8String:host_map_name];
+    NSString *manifestMap = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
     BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
-    const char *manifestMap = selected[0].title[0] ? selected[0].title : mapName;
-    // Hash/stage files off the guest lock: the game thread may be running while
-    // the overlay is open, and hashing or copying large BSPs can take seconds.
-    unsigned manifest_saved = rt_guest_suspend();
-    int rc = rt_lan_library_build_manifest(&_library, selected, count, host_name().UTF8String,
-                                           "hosting", manifestMap, RT_LAN_UDP_PORT_DEFAULT,
-                                           &limits, &manifest, err, sizeof(err));
-    if (rc < 0) {
-        rt_guest_resume(manifest_saved);
-        free(selected);
-        [self showError:@"Cannot prepare map share" message:[NSString stringWithUTF8String:err]];
-        rt_lan_manifest_free(&manifest);
-        return;
-    }
-    // External Workshop/legacy maps are served from their source path; copy
-    // them and their loose assets into the host overlay so the host engine can
-    // find `maps/<name>.bsp` when the queued `map` command runs.
-    if (rt_lan_library_stage_manifest(self.modRoot.UTF8String, &manifest, err, sizeof(err)) < 0) {
-        rt_guest_resume(manifest_saved);
-        free(selected);
-        [self showError:@"Cannot prepare host map files" message:[NSString stringWithUTF8String:err]];
-        rt_lan_manifest_free(&manifest);
-        return;
-    }
-    // Preserve the original pack/Workshop id on staged map copies so a later
-    // refresh still shows the map's Steam Workshop title instead of a number.
-    for (size_t i = 0; i < count; ++i) {
-        if (selected[i].source == RT_LAN_MAP_BUILTIN) continue;
-        if (selected[i].pack[0] && strcmp(selected[i].pack, "local") != 0) {
-            char sidecar_err[256] = "";
-            const char *sidecar_pack = selected[i].workshop_id[0] ? selected[i].workshop_id : selected[i].pack;
-            if (rt_lan_library_set_map_pack(self.modRoot.UTF8String, selected[i].name,
-                                            sidecar_pack, sidecar_err, sizeof(sidecar_err)) < 0)
-                fprintf(stderr, "[lan] cannot record pack for %s: %s\n",
-                        selected[i].name, sidecar_err);
+    NSString *modRoot = self.modRoot ?: [self computeModRoot];
+    NSString *hostName = host_name();
+    NSString *profileName = [NSString stringWithUTF8String:rt_game_profile_current()->name];
+    NSString *profileMod = [NSString stringWithUTF8String:rt_game_profile_current()->mod];
+    self.preparingHost = YES;
+    self.hostButton.enabled = NO;
+    self.statusLabel.stringValue = @"Preparing map and LAN service…";
+    __weak P2MacLanManager *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        P2MacLanManager *strong = weakSelf;
+        if (!strong) { free(selected); return; }
+        rt_paths_install_client_dll_stub(profileMod.UTF8String);
+        rt_lan_limits limits;
+        rt_lan_default_limits(&limits);
+        char err[256] = "";
+        __block rt_lan_manifest manifest;
+        rt_lan_manifest_init(&manifest);
+        rt_lan_library lib_copy;
+        memset(&lib_copy, 0, sizeof(lib_copy));
+        snprintf(lib_copy.mod_root, sizeof(lib_copy.mod_root), "%s", modRoot.UTF8String);
+        const char *failTitle = "Cannot prepare map share";
+        int rc = rt_lan_library_build_manifest(&lib_copy, selected, count, hostName.UTF8String,
+                                               "hosting", manifestMap.UTF8String, RT_LAN_UDP_PORT_DEFAULT,
+                                               &limits, &manifest, err, sizeof(err));
+        if (rc == 0) {
+            rc = rt_lan_library_stage_manifest(modRoot.UTF8String, &manifest, err, sizeof(err));
+            if (rc < 0) failTitle = "Cannot prepare host map files";
         }
-    }
-    rt_guest_resume(manifest_saved);
-    free(selected);
-    char ip[64] = "0.0.0.0";
-    rt_lan_local_ip(ip, sizeof(ip));
-    self.localIP = [NSString stringWithUTF8String:ip];
+        if (rc == 0) {
+            for (size_t i = 0; i < count; ++i) {
+                if (selected[i].source == RT_LAN_MAP_BUILTIN) continue;
+                char host_map[128];
+                rt_lan_library_host_map_name(&selected[i], host_map, sizeof(host_map));
+                char sidecar_err[256] = "";
+                const char *sidecar_pack = selected[i].workshop_id[0] ? selected[i].workshop_id : selected[i].pack;
+                if (selected[i].pack[0] && strcmp(selected[i].pack, "local") != 0) {
+                    if (rt_lan_library_set_map_pack(modRoot.UTF8String, host_map,
+                                                    sidecar_pack, sidecar_err, sizeof(sidecar_err)) < 0)
+                        fprintf(stderr, "[lan] cannot record pack for %s: %s\n",
+                                host_map, sidecar_err);
+                }
+                if (selected[i].title[0]) {
+                    rt_lan_library_set_map_title(modRoot.UTF8String, host_map, selected[i].title,
+                                                 sidecar_err, sizeof(sidecar_err));
+                }
+            }
+        }
+        free(selected);
+        char ip[64] = "0.0.0.0";
+        char codebuf[16] = "";
+        rt_lan_server *server = NULL;
+        if (rc == 0 && (rt_lan_local_ip(ip, sizeof(ip)) < 0 || !strcmp(ip, "0.0.0.0"))) {
+            snprintf(err, sizeof(err), "No LAN IPv4 address found.");
+            failTitle = "Cannot host LAN game";
+            rc = -1;
+        }
+        if (rc == 0) {
+            rt_lan_generate_pairing_code(codebuf, sizeof(codebuf));
+            if (rt_lan_server_start(&server, ip, RT_LAN_HTTP_PORT_DEFAULT, modRoot.UTF8String,
+                                    &limits, err, sizeof(err)) < 0) {
+                server = NULL;
+                if (rt_lan_server_start(&server, ip, 0, modRoot.UTF8String,
+                                        &limits, err, sizeof(err)) < 0)
+                    server = NULL;
+            }
+            if (server && rt_lan_server_set_pairing_code(server, codebuf, err, sizeof(err)) < 0) {
+                rt_lan_server_stop(server);
+                server = NULL;
+            }
+            if (server && rt_lan_server_set_manifest(server, &manifest, err, sizeof(err)) < 0) {
+                rt_lan_server_stop(server);
+                server = NULL;
+            }
+            if (!server) {
+                rc = -1;
+                if (failTitle == NULL || !strcmp(failTitle, "Cannot prepare map share"))
+                    failTitle = "Cannot start LAN service";
+            }
+        }
+        NSString *errorText = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
+        NSString *titleText = rc < 0 ? [NSString stringWithUTF8String:failTitle] : nil;
+        if (rc < 0) { rt_lan_manifest_free(&manifest); rt_lan_manifest_init(&manifest); }
+        NSString *ipString = rc == 0 ? [NSString stringWithUTF8String:ip] : nil;
+        NSString *codeString = rc == 0 ? [NSString stringWithUTF8String:codebuf] : nil;
+        P2MacLanManager *target = weakSelf;
+        if (!target) {
+            if (server) rt_lan_server_stop(server);
+            rt_lan_manifest_free(&manifest);
+            return;
+        }
+        [target enqueueMain:^{
+            P2MacLanManager *v = weakSelf;
+            if (!v) {
+                if (server) rt_lan_server_stop(server);
+                rt_lan_manifest_free(&manifest);
+                return;
+            }
+            v.preparingHost = NO;
+            if (rc < 0 || !server) {
+                [v updateSummary];
+                [v showError:titleText message:errorText];
+                return;
+            }
+            v.localIP = ipString;
+            v.pairingCode = codeString;
+            v.server = server;
+            v.httpPort = rt_lan_server_port(server);
+            rt_lan_manifest_free(&_manifest);
+            v.manifest = manifest;
+            v.manifestValid = YES;
+            v.hosting = YES;
+            [v updateJoinAvailability];
 
-    // Build the manifest off the guest lock (hashing large BSPs can take time).
-    // Listen on all interfaces: the Bonjour-resolved address can be on a
-    // different interface than the one we display as the host IP.
-    rt_lan_server *server = NULL;
-    unsigned saved = rt_guest_suspend();
-    char root[1024];
-    snprintf(root, sizeof(root), "%s", self.modRoot.UTF8String);
-    if (rt_lan_server_start(&server, NULL, RT_LAN_HTTP_PORT_DEFAULT, root, &limits, err, sizeof(err)) < 0) {
-        server = NULL;
-        // Port 27016 may be busy; fall back to an ephemeral port.
-        if (rt_lan_server_start(&server, NULL, 0, root, &limits, err, sizeof(err)) < 0)
-            server = NULL;
-    }
-    if (server && rt_lan_server_set_manifest(server, &manifest, err, sizeof(err)) < 0) {
-        rt_lan_server_stop(server);
-        server = NULL;
-    }
-    rt_guest_resume(saved);
-    if (!server) {
-        [self showError:@"Cannot start LAN service" message:[NSString stringWithUTF8String:err]];
-        rt_lan_manifest_free(&manifest);
-        return;
-    }
-    self.server = server;
-    self.httpPort = rt_lan_server_port(server);
-    rt_lan_manifest_free(&_manifest);
-    self.manifest = manifest;
-    self.manifestValid = YES;
-    self.hosting = YES;
-    [self updateJoinAvailability];
+            // Bonjour advertisement.
+            NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", hostName];
+            v.publishedHostName = serviceName;
+            NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:v.httpPort];
+            NSDictionary *txt = @{
+                @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
+                @"game": [profileName dataUsingEncoding:NSUTF8StringEncoding],
+                @"mod": [profileMod dataUsingEncoding:NSUTF8StringEncoding],
+                @"state": [@"waiting" dataUsingEncoding:NSUTF8StringEncoding],
+                @"map": [mapName dataUsingEncoding:NSUTF8StringEncoding],
+                @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
+                @"ip": [v.localIP dataUsingEncoding:NSUTF8StringEncoding],
+            };
+            NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
+            if (txtData) [service setTXTRecordData:txtData];
+            service.delegate = v;
+            [service scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            [service publish];
+            v.service = service;
 
-    // Bonjour advertisement.
-    NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", host_name()];
-    self.publishedHostName = serviceName;
-    NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:self.httpPort];
-    NSDictionary *txt = @{
-        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
-        @"game": [[NSString stringWithUTF8String:rt_game_profile_current()->name] dataUsingEncoding:NSUTF8StringEncoding],
-        @"mod": [[NSString stringWithUTF8String:rt_game_profile_current()->mod] dataUsingEncoding:NSUTF8StringEncoding],
-        @"state": [@"waiting" dataUsingEncoding:NSUTF8StringEncoding],
-        @"map": [[NSString stringWithUTF8String:mapName] dataUsingEncoding:NSUTF8StringEncoding],
-        @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
-        // Explicit IPv4 candidate: mDNS hostname resolution can return a
-        // 169.254 link-local address first, which sv_lan rejects.
-        @"ip": [self.localIP dataUsingEncoding:NSUTF8StringEncoding],
-    };
-    NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
-    if (txtData) [service setTXTRecordData:txtData];
-    service.delegate = self;
-    [service scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    [service publish];
-    self.service = service;
-
-    // Wait for the iPad to download the manifest before loading the level, so
-    // the HTTP server and the host's map load cannot race each other.
-    self.waitingForClient = YES;
-    self.pendingMapName = [NSString stringWithUTF8String:mapName];
-    self.pendingMapDisplay = [NSString stringWithUTF8String:manifestMap];
-    self.pendingMapIsBuiltin = builtin;
-    if (builtin) {
-        self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Waiting for a client to join %@ on %@:%d.\nBuilt-in co-op level: both devices already have the game data, so no files are sent. Tap Download & Join on the other device; the level then starts.",
-            self.pendingMapDisplay, self.localIP, self.httpPort];
-    } else {
-        self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device; the level then starts and the HTTP server closes.",
-            self.pendingMapDisplay, self.localIP, self.httpPort,
-            self.manifest.file_count, format_size(self.manifest.total_bytes)];
-    }
-    [self updateSummary];
+            v.waitingForClient = YES;
+            v.pendingMapName = hostMapName;
+            v.pendingMapDisplay = manifestMap;
+            v.pendingMapIsBuiltin = builtin;
+            if (builtin) {
+                v.statusLabel.stringValue = [NSString stringWithFormat:
+                    @"Waiting for a client to join %@ on %@:%d.\nBuilt-in co-op level: both devices already have the game data, so no files are sent. Tap Download & Join on the other device and enter the pairing code; the level then starts.",
+                    v.pendingMapDisplay, v.localIP, v.httpPort];
+            } else {
+                v.statusLabel.stringValue = [NSString stringWithFormat:
+                    @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device and enter the pairing code; the level then starts and the HTTP server closes.",
+                    v.pendingMapDisplay, v.localIP, v.httpPort,
+                    v.manifest.file_count, format_size(v.manifest.total_bytes)];
+            }
+            [v updateSummary];
+        }];
+    });
 }
 
 - (void)startHostedMap {
     if (!self.hosting || !self.pendingMapName.length) return;
+    self.lastQueueError = nil;
     // Queued commands are drained on the game thread. Portal 2 picks the game
     // mode from the map name prefix (mp_coop_*), so force co-op explicitly for
     // Workshop maps with arbitrary numeric filenames. The wait timeouts are
     // cheat-protected and otherwise drop the host after ~10 s without a client.
-    rt_console_queue_command("sv_allowdownload", "0");
-    rt_console_queue_command("sv_lan", "1");
-    rt_console_queue_command("sv_cheats", "1");
-    rt_console_queue_command("mp_wait_for_other_player_notconnecting_timeout", "600");
-    rt_console_queue_command("mp_wait_for_other_player_timeout", "600");
+    BOOL ok = YES;
+    ok &= [self queueConsoleCommand:"sv_allowdownload" arg:"0"];
+    ok &= [self queueConsoleCommand:"sv_lan" arg:"1"];
+    // Do not use sv_password: Source clients stop at "requiring pw yes"
+    // waiting for its password dialog unless SetConnectionPassword() ran.
+    ok &= [self queueConsoleCommand:"sv_cheats" arg:"1"];
+    ok &= [self queueConsoleCommand:"mp_wait_for_other_player_notconnecting_timeout" arg:"600"];
+    ok &= [self queueConsoleCommand:"mp_wait_for_other_player_timeout" arg:"600"];
     char map_arg[512];
     snprintf(map_arg, sizeof(map_arg), "%s *mp", self.pendingMapName.UTF8String);
-    rt_console_queue_command("map", map_arg);
+    ok &= [self queueConsoleCommand:"map" arg:map_arg];
+    if (ok) {
+        self.hostedMapStarted = YES;
+        NSString *display = self.pendingMapDisplay.length ? self.pendingMapDisplay : self.pendingMapName;
+        [self endHostingAfterMapStartWithDisplay:display];
+    } else {
+        self.statusLabel.stringValue = self.lastQueueError;
+    }
+}
+
+// The pre-game hosting offer (Bonjour + HTTP transfer server) is only needed
+// until the map starts. Keep the LAN cvars for the listen server, but end the
+// dialog's hosting state so the Host controls and Join tab are usable again
+// once the match is over.
+- (void)endHostingAfterMapStartWithDisplay:(NSString *)display {
+    if (self.service) {
+        [self.service stop];
+        [self.service removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        self.service = nil;
+    }
+    if (self.server) {
+        unsigned saved = rt_guest_suspend();
+        rt_lan_server_stop(self.server);
+        rt_guest_resume(saved);
+        self.server = NULL;
+    }
+    self.hosting = NO;
+    self.waitingForClient = NO;
+    self.hostedMapStarted = NO;
+    self.pendingMapName = nil;
+    self.pendingMapDisplay = nil;
+    self.pendingMapIsBuiltin = NO;
+    self.publishedHostName = nil;
+    self.pairingCode = nil;
+    self.httpPort = 0;
+    self.statusLabel.stringValue = [NSString stringWithFormat:
+        @"Starting %@ (LAN UDP %d). Waiting for the other player to finish loading…",
+        display.length ? display : @"map", RT_LAN_UDP_PORT_DEFAULT];
+    self.waitingForJoinerConnect = YES;
+    self.nextConnectCheck = NSDate.date.timeIntervalSinceReferenceDate + 0.5;
+    [self updateJoinAvailability];
+    [self updateSummary];
 }
 
 - (void)stopClicked:(id)sender {
@@ -1011,17 +1291,26 @@ static void set_host_error(NSString *title, NSString *message) {
         rt_guest_resume(saved);
         self.server = NULL;
     }
-    if (self.hosting) {
-        rt_console_queue_command("sv_lan", "0");
+    rt_console_cancel_command("map");
+    BOOL wasHosting = self.hosting || self.hostedMapStarted;
+    BOOL hadStarted = self.hostedMapStarted;
+    if (wasHosting) {
+        [self restoreHostCvars];
+        if (hadStarted) [self queueConsoleCommand:"disconnect" arg:NULL];
     }
     self.hosting = NO;
     self.waitingForClient = NO;
+    self.waitingForJoinerConnect = NO;
+    self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
     self.pendingMapIsBuiltin = NO;
     self.publishedHostName = nil;
+    self.pairingCode = nil;
     self.httpPort = 0;
-    self.statusLabel.stringValue = @"Not hosting.";
+    self.statusLabel.stringValue = self.lastQueueError.length
+        ? [NSString stringWithFormat:@"Not hosting. %@", self.lastQueueError] : @"Not hosting.";
+    self.lastQueueError = nil;
     [self updateJoinAvailability];
     [self updateSummary];
 }
@@ -1040,8 +1329,9 @@ static void set_host_error(NSString *title, NSString *message) {
     }
     if (self.hosting && self.pendingMapDisplay.length) {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Client is ready — HTTP server closed. Starting %@ (LAN UDP %d).\nStop hosting to end the session.",
-            self.pendingMapDisplay, RT_LAN_UDP_PORT_DEFAULT];
+            @"Client is ready — HTTP server closed. Starting %@ (LAN UDP %d).\nStop hosting to end the session.%@",
+            self.pendingMapDisplay, RT_LAN_UDP_PORT_DEFAULT,
+            self.lastQueueError.length ? [@"\n" stringByAppendingString:self.lastQueueError] : @""];
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
             @"Map delivered — HTTP server closed. Game still hosted on LAN UDP %d.\nStop hosting to end the session.", RT_LAN_UDP_PORT_DEFAULT];
@@ -1061,6 +1351,7 @@ static void set_host_error(NSString *title, NSString *message) {
         if (!self.selectedJoinEntry && self.joinEntries.count) {
             self.selectedJoinEntry = self.joinEntries.firstObject;
             [self rebuildJoinEntries];
+            [self focusJoinPairingField];
         } else {
             [self updateJoinDetail];
         }
@@ -1083,8 +1374,24 @@ static void set_host_error(NSString *title, NSString *message) {
             self.waitingForClient = NO;
             [self startHostedMap];
             [self updateSummary];
+        } else {
+            [self closeTransferServerAfterDelivery];
         }
-        [self closeTransferServerAfterDelivery];
+    }
+    if (self.waitingForJoinerConnect) {
+        if (!self.panel.isVisible) {
+            self.waitingForJoinerConnect = NO;
+        } else {
+            NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+            if (now >= self.nextConnectCheck) {
+                self.nextConnectCheck = now + 0.5;
+                const char *ip = self.localIP.length ? self.localIP.UTF8String : "127.0.0.1";
+                if (host_udp_players(ip, RT_LAN_UDP_PORT_DEFAULT) >= 2) {
+                    self.waitingForJoinerConnect = NO;
+                    [self hidePanel];
+                }
+            }
+        }
     }
 }
 
@@ -1100,6 +1407,7 @@ static void set_host_error(NSString *title, NSString *message) {
 // Window/tab delegates
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if (self.hosting) [self stopHosting];
     [self stopBrowsing];
     [self focusGameWindow];
 }
@@ -1108,7 +1416,9 @@ static void set_host_error(NSString *title, NSString *message) {
     if (!self.joinTable) return;
     if (tabViewItem == self.joinTab) {
         if (self.hosting) [self updateJoinAvailability];
-        else [self startBrowsing];
+        else {
+            [self startBrowsing];
+        }
     } else {
         [self stopBrowsing];
     }
@@ -1274,13 +1584,14 @@ static void set_host_error(NSString *title, NSString *message) {
     P2MacJoinEntry *entry = nil;
     for (P2MacJoinEntry *e in self.joinEntries)
         if ([e.name isEqualToString:sender.name]) { entry = e; break; }
+    BOOL autoSelected = NO;
     if (!entry) {
         entry = [P2MacJoinEntry new];
         entry.name = sender.name;
         [self.joinEntries addObject:entry];
         // Select the first server, but never replace an existing selection
         // when more servers show up.
-        if (!self.selectedJoinEntry) self.selectedJoinEntry = entry;
+        if (!self.selectedJoinEntry) { self.selectedJoinEntry = entry; autoSelected = YES; }
     }
     entry.address = address;
     entry.port = (int)sender.port;
@@ -1291,6 +1602,7 @@ static void set_host_error(NSString *title, NSString *message) {
     entry.remoteMod = mod;
     entry.builtinHost = isBuiltin;
     entry.error = nil;
+    if (autoSelected) [self focusJoinPairingField];
     if (isBuiltin) {
         // Built-in co-op hosts advertise everything in the Bonjour TXT record
         // and run no HTTP server: both games already have the level data.
@@ -1360,14 +1672,13 @@ static void set_host_error(NSString *title, NSString *message) {
 - (void)fetchJoinInfo:(P2MacJoinEntry *)entry {
     if (entry.builtinHost || entry.infoFetching) return;
     entry.infoFetching = YES;
-    entry.infoLoaded = NO;
-    entry.infoValid = NO;
     entry.error = nil;
     NSString *address = [entry.address copy];
     int port = entry.port;
     const rt_game_profile *profile = rt_game_profile_current();
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
+    NSString *pairing = [self trimmedPairingCode];
     __weak P2MacLanManager *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         rt_lan_limits limits;
@@ -1377,6 +1688,7 @@ static void set_host_error(NSString *title, NSString *message) {
         rt_lan_client_options opt;
         rt_lan_client_options_default(&opt);
         opt.timeout_ms = 4000;
+        if (pairing.length) snprintf(opt.pairing_code, sizeof(opt.pairing_code), "%s", pairing.UTF8String);
         char err[256] = "";
         int rc = rt_lan_client_fetch_info(address.UTF8String, port, &limits, expectGame.UTF8String,
                                           expectMod.UTF8String, &info, &opt, err, sizeof(err));
@@ -1392,13 +1704,22 @@ static void set_host_error(NSString *title, NSString *message) {
             entry.infoFetching = NO;
             if (![strong.joinEntries containsObject:entry]) return;
             entry.infoLoaded = YES;
-            entry.infoValid = rc == 0;
+            BOOL needsCode = rc < 0 && remoteError && [remoteError rangeOfString:@"HTTP 401"].location != NSNotFound;
+            entry.needsPairingCode = needsCode;
+            entry.infoValid = (rc == 0 || needsCode);
             if (map.length) entry.mapName = map;
             if (state.length) entry.state = state;
             entry.totalBytes = total;
             entry.fileCount = files;
-            if (rc < 0) entry.error = remoteError.length ? remoteError : @"Host did not answer";
-            else { entry.error = nil; entry.infoAttempts = 0; }
+            if (needsCode) {
+                entry.error = nil;
+                entry.infoAttempts = 0;
+            } else if (rc < 0) {
+                entry.error = remoteError.length ? remoteError : @"Host did not answer";
+            } else {
+                entry.error = nil;
+                entry.infoAttempts = 0;
+            }
             [strong rebuildJoinEntries];
             if (strong.selectedJoinEntry == entry) [strong updateJoinDetail];
             if (rc < 0 && entry.infoAttempts < 30) {
@@ -1409,7 +1730,7 @@ static void set_host_error(NSString *title, NSString *message) {
                     if (!m || !m.panel.isVisible || m.tabs.selectedTabViewItem != m.joinTab ||
                         m.hosting || atomic_load(&m->_joinActive)) return;
                     if (![m.joinEntries containsObject:entry] || entry.builtinHost ||
-                        entry.infoValid || entry.infoFetching) return;
+                        entry.needsPairingCode || entry.infoValid || entry.infoFetching) return;
                     [m fetchJoinInfo:entry];
                 }];
             }
@@ -1421,12 +1742,49 @@ static void set_host_error(NSString *title, NSString *message) {
     [self.joinTable reloadData];
     NSInteger idx = self.selectedJoinEntry ? (NSInteger)[self.joinEntries indexOfObject:self.selectedJoinEntry] : NSNotFound;
     if (idx != NSNotFound) {
-        if (self.joinTable.selectedRow != idx)
+        if (self.joinTable.selectedRow != idx) {
+            BOOL oldSuppress = self.suppressJoinSelectionFocus;
+            self.suppressJoinSelectionFocus = YES;
             [self.joinTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)idx] byExtendingSelection:NO];
+            self.suppressJoinSelectionFocus = oldSuppress;
+        }
     } else if (self.joinTable.selectedRow >= 0) {
         [self.joinTable deselectAll:nil];
     }
     [self updateJoinDetail];
+}
+
+- (NSString *)trimmedPairingCode {
+    return pairing_digits(self.joinPairingField.stringValue);
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object != self.joinPairingField) return;
+    NSString *digits = pairing_digits(self.joinPairingField.stringValue);
+    if (![digits isEqualToString:self.joinPairingField.stringValue])
+        self.joinPairingField.stringValue = digits;
+    [self updateJoinDetail];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    (void)textView;
+    if (control != self.joinPairingField) return NO;
+    if (commandSelector == @selector(insertNewline:) ||
+        commandSelector == @selector(insertNewlineIgnoringFieldEditor:) ||
+        commandSelector == @selector(insertLineBreak:)) {
+        if (self.joinButton.enabled) [self joinClicked:nil];
+        else [self updateJoinDetail];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)notification {
+    if (notification.object != self.joinPairingField) return;
+    P2MacJoinEntry *e = self.selectedJoinEntry;
+    if (e && !e.builtinHost && e.infoValid && !e.infoFetching && !atomic_load(&_joinActive) &&
+        self.trimmedPairingCode.length == LAN_PAIRING_LENGTH)
+        [self fetchJoinInfo:e];
 }
 
 - (void)updateJoinDetail {
@@ -1451,13 +1809,20 @@ static void set_host_error(NSString *title, NSString *message) {
                 @"Selected: %@ — %@\nBuilt-in co-op level: no download needed, host %@ (UDP %d)",
                 e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?",
                 e.address, e.udpPort];
+        } else if (e.needsPairingCode) {
+            self.joinDetailLabel.stringValue = [NSString stringWithFormat:
+                @"Selected: %@ — %@\nPairing code required — enter the code shown on the host.",
+                e.name.length ? e.name : e.address, e.mapName.length ? e.mapName : @"?"];
         } else {
             self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ — %@\n%@, %zu files, host %@:%d",
                                                 e.name.length ? e.name : e.address,
                                                 e.mapName.length ? e.mapName : @"?",
                                                 format_size(e.totalBytes), e.fileCount, e.address, e.port];
         }
-        self.joinButton.enabled = YES;
+        BOOL haveCode = self.trimmedPairingCode.length == LAN_PAIRING_LENGTH;
+        if (!haveCode)
+            self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"%@\nEnter the 4-digit pairing code shown on the host.", self.joinDetailLabel.stringValue];
+        self.joinButton.enabled = haveCode;
     } else if (e.error.length) {
         self.joinDetailLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ — %@",
                                             e.name.length ? e.name : e.address, e.error];
@@ -1473,6 +1838,11 @@ static void set_host_error(NSString *title, NSString *message) {
     if (self.hosting) return;
     P2MacJoinEntry *e = self.selectedJoinEntry;
     if (!e || !e.infoValid || atomic_load(&_joinActive)) return;
+    if (self.trimmedPairingCode.length != LAN_PAIRING_LENGTH) {
+        self.joinDetailLabel.stringValue = @"Enter the 4-digit pairing code shown on the host.";
+        self.joinButton.enabled = NO;
+        return;
+    }
     if (!rt_mac_game_ui_visible() || self.hosting) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = self.hosting ? @"Stop hosting and join?" : @"Leave current game?";
@@ -1492,6 +1862,9 @@ static void set_host_error(NSString *title, NSString *message) {
     (void)sender;
     if (atomic_load(&_joinActive)) {
         atomic_store(&_joinCancel, 1);
+        ++self.joinGeneration;
+        rt_console_cancel_command("connect");
+        rt_console_cancel_command("disconnect");
         self.joinStatusLabel.stringValue = @"Cancelling…";
     }
 }
@@ -1518,10 +1891,12 @@ static int join_cancel_cb(void *ctx) {
 
 - (void)beginJoin:(P2MacJoinEntry *)entry {
     if (!entry || !entry.infoValid || atomic_load(&_joinActive)) return;
+    if (self.trimmedPairingCode.length != LAN_PAIRING_LENGTH) return;
     BOOL needDisconnect = !rt_mac_game_ui_visible();
     if (self.hosting) [self stopHosting];
     atomic_store(&_joinCancel, 0);
     atomic_store(&_joinActive, 1);
+    NSUInteger generation = ++self.joinGeneration;
     [self stopBrowsing];
     self.joinButton.enabled = NO;
     self.cancelJoinButton.hidden = NO;
@@ -1537,14 +1912,17 @@ static int join_cancel_cb(void *ctx) {
     int port = entry.port;
     BOOL builtinHost = entry.builtinHost;
     int udpHint = entry.udpPort;
+    NSString *pairing = [self trimmedPairingCode];
     __weak P2MacLanManager *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2MacLanManager *strong = weakSelf;
         if (!strong) return;
+        rt_paths_install_client_dll_stub(expectMod.UTF8String);
         rt_lan_limits limits;
         rt_lan_default_limits(&limits);
         rt_lan_client_options opt;
         rt_lan_client_options_default(&opt);
+        snprintf(opt.pairing_code, sizeof(opt.pairing_code), "%s", pairing.UTF8String);
         opt.progress = join_progress_cb;
         opt.cancelled = join_cancel_cb;
         opt.ctx = (__bridge void *)strong;
@@ -1563,6 +1941,8 @@ static int join_cancel_cb(void *ctx) {
                                           expectMod.UTF8String, &fresh, &opt, err, sizeof(err));
             if (fresh.udp_port > 0) udpPort = fresh.udp_port;
             if (rc == 0) {
+                char reuse_err[256] = "";
+                rt_lan_library_reuse_existing_map(modRoot.UTF8String, &fresh, reuse_err, sizeof(reuse_err));
                 [strong enqueueMain:^{
                     if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Comparing files…";
                 }];
@@ -1606,34 +1986,55 @@ static int join_cancel_cb(void *ctx) {
         P2MacLanManager *v = weakSelf;
         if (!v) return;
         [v enqueueMain:^{
+            if (v.joinGeneration != generation) {
+                atomic_store(&v->_joinActive, 0);
+                v.cancelJoinButton.hidden = YES;
+                return;
+            }
             atomic_store(&v->_joinActive, 0);
             v.cancelJoinButton.hidden = YES;
             if (rc == 0) {
                 v.joinProgress.doubleValue = 1;
                 v.joinStatusLabel.stringValue = @"Download complete — joining…";
-                [v finishJoinToHost:host needDisconnect:needDisconnect];
+                [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation needDisconnect:needDisconnect];
             } else {
                 v.joinProgress.hidden = YES;
+                NSString *shownError = [errorText rangeOfString:@"HTTP 401"].location != NSNotFound
+                    ? @"pairing code rejected (HTTP 401)" : errorText;
                 v.joinStatusLabel.stringValue = rc == -2 ? @"Download cancelled."
-                    : [NSString stringWithFormat:@"Download failed: %@", errorText];
+                    : [NSString stringWithFormat:@"Download failed: %@", shownError];
                 [v updateJoinDetail];
             }
         }];
     });
 }
 
-- (void)finishJoinToHost:(NSString *)host needDisconnect:(BOOL)needDisconnect {
+- (void)finishJoinToHost:(NSString *)host port:(int)port pairing:(NSString *)pairing generation:(NSUInteger)generation needDisconnect:(BOOL)needDisconnect {
+    NSString *connectAddress = port > 0 ? [NSString stringWithFormat:@"%@:%d", host, port] : [host copy];
+    self.lastQueueError = nil;
     // Queue engine commands; sdl_input.c drains them on the game thread. Only
     // disconnect when actually in a game: running disconnect in the main menu
     // can leave the UI without menu items.
     if (needDisconnect) {
-        rt_console_queue_command("disconnect", NULL);
-        NSString *connectHost = [host copy];
+        if (![self queueConsoleCommand:"disconnect" arg:NULL]) {
+            self.joinStatusLabel.stringValue = self.lastQueueError;
+            return;
+        }
+        NSString *connectHost = [connectAddress copy];
         [self scheduleAfter:0.5 block:^{
-            rt_console_queue_command("connect", connectHost.UTF8String);
+            if (self.joinGeneration != generation) return;
+            if (![self queueConsoleCommand:"connect" arg:connectHost.UTF8String]) {
+                self.joinStatusLabel.stringValue = self.lastQueueError;
+                return;
+            }
         }];
     } else {
-        rt_console_queue_command("connect", host.UTF8String);
+        BOOL ok = YES;
+        ok &= [self queueConsoleCommand:"connect" arg:connectAddress.UTF8String];
+        if (!ok) {
+            self.joinStatusLabel.stringValue = self.lastQueueError;
+            return;
+        }
     }
     [self hidePanel];
 }
@@ -1661,12 +2062,10 @@ static int join_cancel_cb(void *ctx) {
     if (row < 0 || (NSUInteger)row >= self.library.count) return nil;
     const rt_lan_map *m = &self.library.maps[row];
     if ([ident isEqualToString:@"use"]) {
-        NSButton *b = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 20)];
+        NSButton *b = [[P2ClickThroughButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 20)];
         [b setButtonType:NSButtonTypeSwitch];
         b.title = @"";
         b.tag = row;
-        b.target = self;
-        b.action = @selector(toggleRow:);
         b.state = [self.checked[row] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         return b;
     }
@@ -1724,6 +2123,18 @@ static int join_cancel_cb(void *ctx) {
     ]];
     return cell;
 }
+- (void)focusJoinPairingField {
+    if (!self.panel.isVisible || self.tabs.selectedTabViewItem != self.joinTab) return;
+    if (self.hosting || atomic_load(&_joinActive) || !self.joinTable.enabled) return;
+    NSWindow *w = self.panel ?: self.gameWindow;
+    if (w) [w makeFirstResponder:self.joinPairingField];
+}
+
+- (void)joinTableClicked:(id)sender {
+    (void)sender;
+    if (self.joinTable.selectedRow >= 0) [self focusJoinPairingField];
+}
+
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     if (notification.object != self.joinTable) return;
     NSInteger row = self.joinTable.selectedRow;
@@ -1733,11 +2144,13 @@ static int join_cancel_cb(void *ctx) {
         return;
     }
     P2MacJoinEntry *e = self.joinEntries[row];
-    if (self.selectedJoinEntry != e) {
+    BOOL changed = self.selectedJoinEntry != e;
+    if (changed) {
         self.selectedJoinEntry = e;
         if (!e.infoLoaded) [self fetchJoinInfo:e];
     }
     [self updateJoinDetail];
+    if (changed && !self.suppressJoinSelectionFocus) [self focusJoinPairingField];
 }
 @end
 

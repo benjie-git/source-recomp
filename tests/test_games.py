@@ -116,10 +116,10 @@ class IosProfiles(unittest.TestCase):
     def c_table(self):
         import re
         text = (self.ROOT / 'runtime/game_profile.c').read_text()
-        rows = re.findall(r'\{"(\w+)", "(\w+)", "([\w-]+)", "(\d+)", "(\w+)", (\d+)\}', text)
+        rows = re.findall(r'\{"(\w+)", "(\w+)", "([\w-]+)", "(\d+)", "(\w+)", (\d+), "([^"]*)"\}', text)
         ios = (self.ROOT / 'runtime/ios/game_ios.c').read_text()
         layouts = {m[0]: (m[1], m[2]) for m in re.findall(r'\{"(\w+)", (\d), (RT_IOS_LAYOUT_\w+)\}', ios)}
-        return {r[0]: (r[0], r[1], r[2], r[3], layouts[r[0]][0], layouts[r[0]][1], r[4], r[5]) for r in rows}
+        return {r[0]: (r[0], r[1], r[2], r[3], layouts[r[0]][0], layouts[r[0]][1], r[4], r[5], r[6]) for r in rows}
 
     def test_every_game_has_an_ios_profile(self):
         table = self.c_table()
@@ -129,6 +129,7 @@ class IosProfiles(unittest.TestCase):
             row = table[name]
             self.assertEqual(row[1], game['mod'])
             self.assertEqual(int(row[3]), game['steam_appid'])
+            self.assertEqual(row[8], game['app_name'])
             self.assertTrue(game['ios_name'] and game['ios_executable'].isidentifier())
             self.assertIn(game['mod'], game['ios_data'])
         # Portal 2 keeps the folder of existing installs.

@@ -69,6 +69,8 @@ int rt_lan_manifest_parse(const char *json, size_t len, rt_lan_manifest *out,
 
 // Path safety.
 int rt_lan_validate_relpath(const char *relpath, char *err, size_t errsize);
+// Restrict received/staged files to asset types maps actually need.
+int rt_lan_path_allowed(const char *relpath, char *err, size_t errsize);
 // Validate relpath and resolve it under root. for_write rejects symlink
 // components and allows missing tail components; for_read requires an existing
 // file whose realpath stays under root. Exact case of existing components is
@@ -78,6 +80,8 @@ int rt_lan_resolve_under_root(const char *root, const char *relpath, int for_wri
 
 // Local LAN IPv4 address (prefers en0/private ranges); 0 on success.
 int rt_lan_local_ip(char *out, size_t size);
+// Generate a numeric pairing code (at least 6 digits) for LAN sessions.
+int rt_lan_generate_pairing_code(char *out, size_t out_size);
 
 // ---- Server ---------------------------------------------------------------
 typedef struct rt_lan_server rt_lan_server;
@@ -86,12 +90,18 @@ typedef struct rt_lan_server rt_lan_server;
 int rt_lan_server_start(rt_lan_server **out, const char *bind_ip, int port, const char *root,
                         const rt_lan_limits *limits, char *err, size_t errsize);
 int rt_lan_server_port(const rt_lan_server *server);
+// Require this pairing code on every HTTP request (info/file/done). The
+// server rejects all requests until a non-empty code is set.
+int rt_lan_server_set_pairing_code(rt_lan_server *server, const char *code,
+                                   char *err, size_t errsize);
 // Replace the active session manifest served by /v1/info and /v1/file/.
 int rt_lan_server_set_manifest(rt_lan_server *server, const rt_lan_manifest *manifest,
                                char *err, size_t errsize);
 // 1 once a client finished syncing (GET /v1/done); the host UI can then stop
 // the HTTP server while keeping the game server running.
 int rt_lan_server_done(const rt_lan_server *server);
+// 1 once the server's overall sharing-session deadline has passed.
+int rt_lan_server_expired(const rt_lan_server *server);
 // Stop listening, close active connections and join the server thread.
 void rt_lan_server_stop(rt_lan_server *server);
 
@@ -102,6 +112,7 @@ typedef int (*rt_lan_cancel_fn)(void *ctx);
 
 typedef struct {
     int timeout_ms;             // per connect/read operation; 0 = 5000
+    char pairing_code[32];      // must match rt_lan_server_set_pairing_code
     rt_lan_progress_fn progress;
     rt_lan_cancel_fn cancelled; // return non-zero to abort with -2
     void *ctx;
