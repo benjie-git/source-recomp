@@ -1,6 +1,6 @@
 # Development log
 
-## Current state (11 December 2026, v0.5.1)
+## Current state (17 December 2026, v0.5.2)
 
 - **Mac**: playable from `~/Applications/Portal 2 Natif.app`. Metal
   (Direct3D 9 bridge to mtld3d) is the default renderer when the Metal
@@ -253,6 +253,13 @@ forcing buffer usage, `gl_bufmode`, an order file of hot functions
 
 ## History
 
+- **17 Dec. 2026** (v0.5.2): the depot check pinned a damaged `client.so`
+  (the clean file plus 4,096 stale bytes), so it rejected every clean
+  download of the 7 December release (#80); its message now shows the
+  hashes and how to replace a stale copy (#89). Portal 2 crash once Steam
+  reports a controller (#71, #91), Steam API libraries from SDK 1.60 on (#91),
+  PE plugin verdicts on coarse file clocks (#92), bugs found with GCC (#93),
+  README workaround for the Workshop out-of-memory first launch (#72, #90).
 - **11 Dec. 2026** (v0.5.1): the installer's steps scroll, so the Build
   button stays on screen when several games show long messages (#78).
 - **10 Dec. 2026** (v0.5.0): Portal Stories: Mel (#52, #68); upstream
