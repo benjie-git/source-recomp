@@ -140,6 +140,7 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UITextField *pairingField;
+@property (nonatomic, strong) UIButton *keyboardDoneButton;
 @property (nonatomic, strong) NSLayoutConstraint *panelCenterY;
 @property (nonatomic, strong) UIStackView *pairingRow;
 @property (nonatomic, strong) UIProgressView *progressView;
@@ -178,16 +179,39 @@ static NSString *size_text(uint64_t bytes) {
         [self.overlayButton addTarget:self action:@selector(openPanel:) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:self.overlayButton];
         [self buildPanel];
-        UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 44)];
-        bar.items = @[
-            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(dismissKeyboard:)],
-        ];
-        [bar sizeToFit];
-        self.pairingField.inputAccessoryView = bar;
+        // Its own button above the keyboard, shown only while an on-screen
+        // keyboard is actually up. An inputAccessoryView would also appear with
+        // a hardware keyboard, and attaching it with reloadInputViews while the
+        // keyboard hides makes the keyboard pop back up.
+        UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+        done.translatesAutoresizingMaskIntoConstraints = NO;
+        UIImageSymbolConfiguration *symbol = [UIImageSymbolConfiguration configurationWithPointSize:20
+                                                                                             weight:UIImageSymbolWeightSemibold];
+        [done setImage:[UIImage systemImageNamed:@"checkmark" withConfiguration:symbol] forState:UIControlStateNormal];
+        done.tintColor = UIColor.systemBlueColor;
+        done.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
+        done.layer.cornerRadius = 22;
+        done.layer.shadowColor = UIColor.blackColor.CGColor;
+        done.layer.shadowOpacity = 0.25;
+        done.layer.shadowRadius = 6;
+        done.layer.shadowOffset = CGSizeMake(0, 2);
+        done.accessibilityLabel = @"Done";
+        done.hidden = YES;
+        [done addTarget:self action:@selector(dismissKeyboard:) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:done];
+        [done.widthAnchor constraintEqualToConstant:44].active = YES;
+        [done.heightAnchor constraintEqualToConstant:44].active = YES;
+        [done.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16].active = YES;
+        [done.bottomAnchor constraintEqualToAnchor:self.keyboardLayoutGuide.topAnchor constant:-12].active = YES;
+        self.keyboardDoneButton = done;
+        for (NSString *name in @[UIKeyboardWillChangeFrameNotification, UIKeyboardWillShowNotification])
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(keyboardFrameChanged:)
+                                                         name:name
+                                                       object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(keyboardFrameChanged:)
-                                                     name:UIKeyboardWillChangeFrameNotification
+                                                 selector:@selector(keyboardWillHide:)
+                                                     name:UIKeyboardWillHideNotification
                                                    object:nil];
         [self startTimer];
         self.hidden = YES;
@@ -497,8 +521,22 @@ static NSString *size_text(uint64_t bytes) {
     [self.scroll scrollRectToVisible:target animated:animated];
 }
 
+- (void)syncKeyboardDoneButtonWithInfo:(NSDictionary *)info {
+    CGRect frame = info[UIKeyboardFrameEndUserInfoKey] ? [info[UIKeyboardFrameEndUserInfoKey] CGRectValue] : CGRectZero;
+    CGRect local = [self convertRect:frame fromView:nil];
+    BOOL onScreen = self.panelOpen && self.pairingField.isFirstResponder && !CGRectIsEmpty(local)
+        && local.size.height > 100 && CGRectGetMinY(local) < CGRectGetMaxY(self.bounds);
+    self.keyboardDoneButton.hidden = !onScreen;
+}
+
+- (void)keyboardWillHide:(NSNotification *)notification {
+    (void)notification;
+    self.keyboardDoneButton.hidden = YES;
+}
+
 - (void)keyboardFrameChanged:(NSNotification *)notification {
     NSDictionary *info = notification.userInfo;
+    [self syncKeyboardDoneButtonWithInfo:info];
     NSTimeInterval duration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     UIViewAnimationCurve curve = [info[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     UIViewAnimationOptions opts = (UIViewAnimationOptions)(curve << 16) | UIViewAnimationOptionAllowUserInteraction;
