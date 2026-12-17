@@ -470,24 +470,46 @@ Two more Duo details:
   `P2_SCREEN_KEYBOARD=1` brings it back). The engine asks for text input and SDL
   then raised the keyboard, which nothing in the touch controls can dismiss: after
   starting the app folded and unfolding it, it covered the bottom half of the game.
-  A hardware keyboard still types in the console: `runtime/ios/sdl_ios.m` keeps
-  a small `UITextField` first responder (with an empty `inputView`, so no
-  on-screen keyboard) and forwards typed characters as `SDL_TEXTINPUT` plus key
-  events; it also reads `UIPress.key.characters`, so keyboards that do not appear
-  in `GCKeyboard` work too;
+  A hardware keyboard still types in the console: while a real hardware keyboard
+  is attached (tracked through `GCKeyboard` notifications, with a short UIKit-key
+  fallback for keyboards that do not appear in `GCKeyboard`), `runtime/ios/sdl_ios.m`
+  makes a small `UITextField` first responder on the game window only (empty
+  `inputView`, so no on-screen keyboard) and resigns and removes it when the
+  keyboard goes away. Text comes from `insertText:` and, because UIKit does not
+  consistently call it for hardware keys, from printable `press.key.characters`;
+  both paths reject C0/C1 controls, DEL, private-use values and `UIKeyInput`
+  special-key constants, and suppress text while Command or Control is held.
+  Arrows, Escape, Home/End, Page Up/Down and function keys still arrive as key
+  events (SDL's own `GCKeyboard` handler, or `SDL_SendKeyboardKey` when SDL has
+  no `GCKeyboard`);
 - a mouse or trackpad needs `UIApplicationSupportsIndirectInputEvents` in
   `Info.plist`, otherwise iOS turns it into touches and SDL ignores its
-  `GCMouse` events. `runtime/ios/sdl_ios.m` wraps `GCMouse` motion to send
-  relative mouse movement during gameplay (menus keep SDL's absolute pointer).
-  During gameplay pointer lock is requested directly on SDL's view controller
-  (SDL only requests it for its `GCMouse` path), so the cursor stays hidden and
-  movement never stops at the screen edge. UIKit only honors pointer lock in a
-  full-screen scene; `UIRequiresFullScreen` was removed because on iPadOS 26+
-  its compatibility mode puts the scene in a scaled, resizable window instead
-  of a full-screen scene (and iPadOS 27 ignores the key anyway). The game
-  follows scene resizes and launches full screen; `touch_controls.m` handles
-  pointer touches through `UIPointerInteraction` for trackpads reported that
-  way; buttons and scroll reach the game in both cases;
+  `GCMouse` events. With that key, SDL 2.30.9 tracks `GCMouse` and answers
+  `prefersPointerLocked` from its `GCMouse` relative mode. The guest engine does
+  not enable relative mouse mode on iOS, so `sdl_ios.m` requests it on the
+  transitions into and out of gameplay, through the same `sdl_input.c` entry
+  point as the game's `SDL_SetRelativeMouseMode` calls (which still records the
+  request for `runtime/native_plugin.c`'s mouse release/restore). Only
+  transitions call SDL, so a console, pause menu, plugin or engine release is
+  not undone by a stale iOS cache. UIKit sometimes ignores the first pointer
+  lock update (notably while a map is loading), so while gameplay wants the
+  lock `sdl_ios.m` asks the view controller to re-evaluate it every 500 ms until
+  `pointerLockState.isLocked` is true. The view controller's
+  `prefersPointerLocked` is overridden to answer from that gameplay request
+  (SDL's own answer follows `SDL_GCMouseRelativeMode()`, which can disagree
+  after the engine's own relative-mode calls); `touch_controls.m` has no hover
+  motion or click fallback.
+  `sdl_ios.m` installs a `GCMouse` motion handler during gameplay because SDL
+  2.30.9's handler truncates trackpad deltas and uses `SDL_GetMouseFocus()`;
+  the main thread publishes the gameplay state and game window through atomics,
+  so the handler queue never reads game state unsafely. In gameplay the touch
+  overlay hides the system pointer with `hiddenPointerStyle`; in menus its
+  `hitTest:` returns nil so SDL's view handles absolute pointer motion and
+  clicks. UIKit only honors pointer lock in a full-screen scene;
+  `UIRequiresFullScreen` was removed because on iPadOS 26+ its compatibility
+  mode puts the scene in a scaled, resizable window instead of a full-screen
+  scene (and iPadOS 27 ignores the key anyway). The game follows scene resizes
+  and launches full screen.
 - `apply_layout` always sets the game window to the scene's size (or the top half in
   portrait). UIKit does not always resize it itself: started folded and then
   unfolded, the game stayed in a corner at the outer display's size.
