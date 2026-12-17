@@ -126,9 +126,10 @@ in Steam with the account that owns it.
    unzip it and open **Natif Installer**. It offers to install the Xcode
    command line tools if they are missing.
 2. Get the game's Linux binaries: click **Open Steam console** in the
-   installer and paste the command it shows, `download_depot 620 661 6767451192724244061`
-   for Portal 2 (`220 224` for Half-Life 2, `400 404` for Portal). Wait for
-   “Depot download complete”.
+   installer and paste the commands it shows: `download_depot 620 661 6767451192724244061`
+   and, for Portal 2, `download_depot 620 624` (its Windows `client.dll`)
+   (`220 224` for Half-Life 2, `400 404` for Portal). Wait for “Depot download
+   complete”.
 3. When the installer has found them, tick the games and click **Build**
    (about 10 minutes each for Portal 2 and Portal, 10 to 20 for Half-Life 2),
    then open the game from the installer. The apps are in `~/Applications`.
@@ -179,7 +180,12 @@ Terminal instead of the installer, iPhone, and the details:
     manifest number picks the release this project supports (Valve's update
     of 7 December 2026, build 27196539). If the build still names a changed
     file after this download, quit Steam, move the `depot_661` folder and the
-    `state_620_661.patch` file next to it out of the way, and download again.
+    `state_620_661.patch` file next to it out of the way, and download again;
+  - its Windows `client.dll` (depot 624): type `download_depot 620 624` in the
+    same console (a few MB), unless the game folder (`portal2/bin/client.dll`)
+    already has it. The engine compares its CRC at signon (LAN co-op and
+    Steam-hosted servers); `setup.sh` and the build tools copy it into the
+    game folder.
 - And/or Half-Life 2 on Steam:
   - the game data (the current version, with `hl2_complete/`): install it
     with Steam, or use `download_depot 220 221` in the Steam console (main

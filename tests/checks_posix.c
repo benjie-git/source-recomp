@@ -559,6 +559,27 @@ RT_CHECK(posix_windows_binaries_of_game_copy_are_invisible) {
     assert(!asi && !dll && exe && x);
 }
 
+RT_CHECK(posix_legacy_client_dll_placeholder_is_removed) {
+    setup();
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/bin", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "portal2/bin/client.dll", "source-recomp client.dll crc placeholder\n");
+    snprintf(path, sizeof(path), "%s/bin", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "bin/client.dll", "source-recomp client.dll crc placeholder\n");
+    // Un vrai fichier dans la surcouche utilisateur est conservé.
+    snprintf(path, sizeof(path), "%s/dir", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "dir/client.dll", "real");
+    assert(!rt_paths_init(game, depot, user));
+    snprintf(path, sizeof(path), "%s/portal2/bin/client.dll", user);
+    errno = 0; assert(access(path, F_OK) != 0 && errno == ENOENT);
+    snprintf(path, sizeof(path), "%s/bin/client.dll", user);
+    errno = 0; assert(access(path, F_OK) != 0 && errno == ENOENT);
+    snprintf(path, sizeof(path), "%s/dir/client.dll", user);
+    assert(access(path, F_OK) == 0);
+    cleanup();
+}
+
 extern const uint8_t testpe_file[];
 extern const uint32_t testpe_file_size;
 static void put_bytes(const char *relative, const uint8_t *data, size_t size) {

@@ -34,8 +34,8 @@ HOMEBREW = Path('/opt/homebrew')
 
 
 # Keys that belong to one game; any other key is shared by every game.
-GAME_KEYS = ('game_root', 'game_links', 'linux_root', 'steam_appid', 'depot_id', 'manifest', 'steam_api_dylib', 'user_dir',
-             'ios_bundle_id')
+GAME_KEYS = ('game_root', 'game_links', 'linux_root', 'windows_root', 'steam_appid', 'depot_id', 'manifest',
+             'steam_api_dylib', 'user_dir', 'ios_bundle_id')
 
 
 def load(path=None):

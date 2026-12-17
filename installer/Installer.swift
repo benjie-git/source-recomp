@@ -36,6 +36,8 @@ struct Game: Identifiable, Equatable {
     let minutes: Int
     var mapCompiler: String? = nil   // Linux depot file of the Puzzle Maker's map compilers (setup.sh --puzzle-maker)
     var linuxManifest: String? = nil // supported release of the Linux depot (config/game-depot.json), nil: the current one
+    var windowsDepot: Int? = nil    // depot of the Windows client.dll (Portal 2: 624, setup.sh)
+    var windowsFile: String? = nil  // client.dll in that depot and in the game folder
 
     var appName: String { "\(title) Natif" }
     var installedApp: URL { home.appendingPathComponent("Applications/\(appName).app") }
@@ -71,6 +73,22 @@ struct Game: Identifiable, Equatable {
         if let depot = findDepot(appID, linuxDepot), isLinuxDepot(depot) { return depot }
         return nil
     }
+    func hasWindowsClient(in gameDir: URL?) -> Bool {
+        guard let windowsFile, let gameDir else { return false }
+        var dir: ObjCBool = false
+        let path = gameDir.appendingPathComponent(windowsFile).path
+        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && !dir.boolValue
+    }
+    func isWindowsDepot(_ url: URL) -> Bool {
+        guard let windowsFile else { return false }
+        var dir: ObjCBool = false
+        let path = url.appendingPathComponent(windowsFile).path
+        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && !dir.boolValue
+    }
+    func findWindows() -> URL? {
+        guard let windowsDepot, let depot = findDepot(appID, windowsDepot), isWindowsDepot(depot) else { return nil }
+        return depot
+    }
 }
 
 let mapCompilerMinutes = 10
@@ -79,7 +97,8 @@ let allGames = [
     Game(id: "portal2", title: "Portal 2", appID: 620, dataDepot: 621, linuxDepot: 661, linuxSize: "about 90 MB",
          marker: "portal2", markerFile: "portal2/pak01_dir.vpk", installFolder: "Portal 2",
          linuxFiles: ["bin/linux32/engine.so", "portal2/bin/linux32/server.so"], minutes: 10,
-         mapCompiler: "bin/linux32/vbsp_linux", linuxManifest: "6767451192724244061"),
+         mapCompiler: "bin/linux32/vbsp_linux", linuxManifest: "6767451192724244061",
+         windowsDepot: 624, windowsFile: "portal2/bin/client.dll"),
     Game(id: "hl2", title: "Half-Life 2", appID: 220, dataDepot: 221, linuxDepot: 224, linuxSize: "about 320 MB",
          marker: "hl2_complete", markerFile: "hl2_complete/gameinfo.txt", installFolder: "Half-Life 2",
          linuxFiles: ["hl2_linux", "bin/engine.so", "hl2_complete/bin/server.so"], minutes: 20),
@@ -139,11 +158,13 @@ enum Phase: Equatable { case ready, installing, done, failed(String) }
 struct GameState: Equatable {
     var game: URL?
     var linux: URL?
+    var windows: URL?
+    var needsWindows = false   // Portal 2 without portal2/bin/client.dll in its game folder
     var selected = false
     var userChose = false      // the user ticked or unticked it: detection no longer changes it
     var built = false
     var dataIssue: String?
-    var ready: Bool { game != nil && linux != nil && dataIssue == nil }
+    var ready: Bool { game != nil && linux != nil && dataIssue == nil && (!needsWindows || windows != nil) }
 }
 
 @MainActor
@@ -179,11 +200,13 @@ final class Installer: ObservableObject {
 
     func setGame(_ game: Game, _ url: URL) { states[game.id]?.game = url; tickIfReady(game) }
     func setLinux(_ game: Game, _ url: URL) { states[game.id]?.linux = url; tickIfReady(game) }
+    func setWindows(_ game: Game, _ url: URL) { states[game.id]?.windows = url; tickIfReady(game) }
 
     /// A game becomes ticked when it is found, unless the user unticked it.
     private func tickIfReady(_ game: Game) {
         guard var s = states[game.id] else { return }
         s.dataIssue = s.game.flatMap { game.dataIssue($0) }
+        s.needsWindows = game.windowsFile != nil && !game.hasWindowsClient(in: s.game)
         if s.ready && !s.userChose { s.selected = true }
         if !s.ready { s.selected = false }
         states[game.id] = s
@@ -192,13 +215,16 @@ final class Installer: ObservableObject {
     func refresh() {
         Task.detached {
             let t = hasCommandLineTools()
-            let found = allGames.map { ($0, $0.findGame(), $0.findLinux()) }
+            let found = allGames.map { ($0, $0.findGame(), $0.findLinux(), $0.findWindows()) }
             await MainActor.run {
                 self.tools = t
-                for (game, g, l) in found {
+                for (game, g, l, w) in found {
                     let s = self.state(game)
                     if s.game == nil || !game.isGameFolder(s.game!) || game.dataIssue(s.game!) != nil { self.states[game.id]?.game = g }
                     if s.linux == nil || !game.isLinuxDepot(s.linux!) { self.states[game.id]?.linux = l }
+                    if game.windowsFile != nil, s.windows == nil || !game.isWindowsDepot(s.windows!) {
+                        self.states[game.id]?.windows = w
+                    }
                     self.tickIfReady(game)
                 }
             }
@@ -536,6 +562,15 @@ struct GameRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Command(text: game.depotCommand, copy: model.copy)
                 }
+                if let file = game.windowsFile, s.needsWindows {
+                    if let url = s.windows {
+                        PathLine(url: url, missing: "")
+                    } else {
+                        Text("Windows client.dll (\(file), needed for LAN co-op and Steam servers): paste this in the Steam console, then wait for “Depot download complete”:")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Command(text: "download_depot \(game.appID) \(game.windowsDepot ?? 0)", copy: model.copy)
+                    }
+                }
                 HStack {
                     if !s.ready { Button("Open Steam console") { model.openSteamConsole() } }
                     if s.game == nil || s.dataIssue != nil {
@@ -763,9 +798,11 @@ enum Main {
         if args.contains("--detect") {
             print("command line tools:", hasCommandLineTools())
             for game in allGames {
-                let g = game.findGame(), l = game.findLinux()
+                let g = game.findGame(), l = game.findLinux(), w = game.findWindows()
                 let issue = g.flatMap { game.dataIssue($0) }
-                print("\(game.id): game \(g?.path ?? "-"), linux \(l?.path ?? "-")\(g != nil && l != nil && issue == nil ? " (ticked)" : "")")
+                let windows = game.windowsFile.map { _ in game.hasWindowsClient(in: g) ? "in-game" : (w?.path ?? "-") } ?? "-"
+                let ready = g != nil && l != nil && issue == nil && (game.windowsFile == nil || game.hasWindowsClient(in: g) || w != nil)
+                print("\(game.id): game \(g?.path ?? "-"), linux \(l?.path ?? "-"), windows \(windows)\(ready ? " (ticked)" : "")")
                 if let issue { print(issue) }
             }
             return
