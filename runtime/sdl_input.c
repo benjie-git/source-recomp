@@ -448,6 +448,16 @@ static void poll_into(CPU *c, uint32_t guest, int *got) {
 // SDL_SetRelativeMouseMode calls passed on to SDL (for the tests).
 static unsigned relative_mode_calls;
 unsigned rt_sdl_relative_mode_calls(void) { return relative_mode_calls; }
+// Same path as the guest's SDL_SetRelativeMouseMode calls, for the iOS runtime
+// (sdl_ios.m): records what the game wants across a native plugin's mouse
+// release and does not fight that release.
+int rt_sdl_request_relative(int on) {
+    rt_mouse_note_relative(on != 0);
+    SDL_bool enabled = on ? SDL_TRUE : SDL_FALSE;
+    if (rt_mouse_released() || (!enabled && !SDL_GetRelativeMouseMode())) return 0;
+    ++relative_mode_calls;
+    return SDL_SetRelativeMouseMode(enabled);
+}
 
 static int sdl_input_shim(CPU *c, const char *name) {
     if (strncmp(name, "SDL_", 4)) return 0;
@@ -516,14 +526,11 @@ static int sdl_input_shim(CPU *c, const char *name) {
         if (px) W32(px, (uint32_t)(x * rt_sdl_window_scale()));
         if (py) W32(py, (uint32_t)(y * rt_sdl_window_scale()));
     } else if (!strcmp(n, "SetRelativeMouseMode")) {
-        rt_mouse_note_relative(rt_arg32(c, 0) != 0);   // gardé de côté tant qu'un greffon tient la souris
-        SDL_bool on = rt_arg32(c, 0) ? SDL_TRUE : SDL_FALSE;
         // Like SDL2, ignore a disable that changes nothing: sdl2-compat would pass
         // it to SDL3, which then stops emulating the game's centre warps for the
         // rest of the session and breaks m_rawinput 0 (issue #38). Enables always
         // go through: sdl2-compat only applies them to existing windows.
-        if (rt_mouse_released() || (!on && !SDL_GetRelativeMouseMode())) c->eax = 0;
-        else { ++relative_mode_calls; c->eax = (uint32_t)SDL_SetRelativeMouseMode(on); }
+        c->eax = (uint32_t)rt_sdl_request_relative(rt_arg32(c, 0) != 0);
         static int last_relative = -1;
         if (rt_input_logging() && (int)rt_arg32(c, 0) != last_relative)
             fprintf(stderr, "[input] %u relative mouse mode %u\n", SDL_GetTicks(), rt_arg32(c, 0));
