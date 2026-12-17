@@ -22,8 +22,11 @@ RT_CHECK(ios_game_profile_from_plist_key) {
     // Portal 2 : dossier des installations existantes, tapes au dos, ICvar connu.
     assert(!strcmp(p2->profile->userdata, "portal2-userdata") && !strcmp(p2->profile->app_id, "620") && p2->back_taps);
     assert(!strcmp(p2->profile->cvar_interface, "VEngineCvar007") && p2->profile->find_command_base == 13);
-    // Builds d'avant la clé P2Game, ou valeur inconnue : Portal 2.
-    assert(rt_ios_game_named(NULL) == p2 && rt_ios_game_named("") == p2 && rt_ios_game_named("ep2") == p2);
+    // Builds d'avant la clé P2Game (absente ou vide) : Portal 2 ; un nom
+    // inconnu (Portal Stories: Mel, « ep2 ») n'a pas de profil.
+    assert(rt_ios_game_named(NULL) == p2 && rt_ios_game_named("") == p2);
+    assert(rt_ios_game_named("ep2") == NULL && rt_ios_game_named("portalstoriesmel") == NULL);
+    rt_game_profile_set_current("portal2");
     assert(rt_ios_current_game() == p2);   // hors iOS
 }
 
