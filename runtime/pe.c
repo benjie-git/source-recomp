@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define MAX_IMAGES 16
 #define MAX_LOADED 16
@@ -194,6 +195,18 @@ int rt_pe_file_matches(const RtPeImage *image, const char *path) {
     // fichier entre les deux ne peut pas associer un verdict au mauvais fichier.
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
+    // Racy-git rule: file times advance by the kernel's clock tick (Linux), so a
+    // file rewritten within the tick it was checked in can come back with the
+    // same inode, size and date. Remember a verdict only for a file dated
+    // strictly before the check, read on the same coarse clock. The clock is
+    // read before fstat: read after the hash, it could already be in a later
+    // tick than a rewrite the date does not show.
+    struct timespec now;
+#ifdef CLOCK_REALTIME_COARSE
+    clock_gettime(CLOCK_REALTIME_COARSE, &now);
+#else
+    clock_gettime(CLOCK_REALTIME, &now);
+#endif
     struct stat info;
     if (fstat(fileno(file), &info) || !S_ISREG(info.st_mode) || (uint64_t)info.st_size != image->file_size) {
         fclose(file);
@@ -214,8 +227,10 @@ int rt_pe_file_matches(const RtPeImage *image, const char *path) {
               rt_pe_hash(data, image->file_size) == image->file_hash;
     free(data);
     fclose(file);
+    struct timespec modified = info.st_mtimespec;
+    int settled = modified.tv_sec < now.tv_sec || (modified.tv_sec == now.tv_sec && modified.tv_nsec < now.tv_nsec);
     pthread_mutex_lock(&lock);
-    if (slot) *slot = (FileVerdict){image, info.st_dev, info.st_ino, info.st_size, info.st_mtimespec, verdict};
+    if (slot) *slot = settled ? (FileVerdict){image, info.st_dev, info.st_ino, info.st_size, modified, verdict} : (FileVerdict){0};
     pthread_mutex_unlock(&lock);
     return verdict;
 }

@@ -628,8 +628,10 @@ static void libc_fd(CPU *c, int op) {
         ssize_t result;
         char own_exe[48]; snprintf(own_exe,sizeof(own_exe),"/proc/%d/exe",(int)getpid());
         if(!strcmp(path,"/proc/self/exe") || !strcmp(path,own_exe)) {
-            const char *program=rt_program_path(); size_t count=strlen(program);if(count>n)count=n;
-            memcpy(rt_write_span(c,a,count),program,count);result=(ssize_t)count;
+            const char *program=rt_program_path();
+            if(!program)result=-1;
+            else {size_t count=strlen(program);if(count>n)count=n;
+                  memcpy(rt_write_span(c,a,count),program,count);result=(ssize_t)count;}
         } else {const char *resolved=rt_read_path(path);result=resolved?readlink(resolved,rt_write_span(c,a,n),n):-1;}
         if(result<0)rt_save_errno(c);
         c->eax=(uint32_t)result;

@@ -250,7 +250,8 @@ static char *initialize_unwritten_outputs(char *shader) {
         const char *value = strstr(name, "Color") && components == 4 ? "vec4(1.0)" : components == 1 ? "0.0"
                           : components == 2 ? "vec2(0.0)" : components == 3 ? "vec3(0.0)" : "vec4(0.0)";
         char assignment[128];
-        snprintf(assignment, sizeof(assignment), "\n%s = %s;", name, value);
+        int count = snprintf(assignment, sizeof(assignment), "\n%s = %s;", name, value);
+        if (count < 0 || (size_t)count >= sizeof(assignment)) continue;   // nom trop long : sortie laissée telle quelle
         if (puts_(&init, assignment)) { free(init.data); return shader; }
     }
     if (!init.data) return shader;
@@ -272,7 +273,8 @@ char *rt_essl1_to_essl3(const char *source, int is_fragment, int emulate) {
         const char *v = p + 8;
         while (*v == ' ' || *v == '\t') ++v;
         if (strncmp(v, "100", 3)) return NULL;
-        p = strchr(p, '\n'); p = p ? p + 1 : p + strlen(p);
+        const char *end = strchr(p, '\n');   // no newline: the directive ends the source
+        p = end ? end + 1 : p + strlen(p);
     } else p = source;
     Buffer out = {0};
     if (puts_(&out, "#version 300 es\n")) return NULL;

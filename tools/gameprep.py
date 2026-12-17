@@ -100,17 +100,28 @@ def depot_mismatch(config, hashes, tool=None):
     return problems, pinned
 
 
-def depot_message(config, problems, pinned):
-    """One `error:` line: the installer shows the last one (installer/Installer.swift)."""
+def depot_message(config, problems, pinned, hashes=None, tool=None):
+    """One `error:` line: the installer shows the last one (installer/Installer.swift).
+    `hashes` (module_hashes()) adds the start of the found and expected SHA-256
+    of changed files, so a report tells an older release from a damaged copy."""
     game = games.profile(config)
-    shown = ', '.join(Path(name).name for name in problems[:6]) + (', ...' if len(problems) > 6 else '')
+    expected = (pinned['tools'][tool] if tool else pinned['sha256']) if hashes else {}
+    def shown_name(name):
+        if name in expected and name in hashes:
+            return f'{Path(name).name} [sha256 {hashes[name][:8]}, expected {expected[name][:8]}]'
+        return Path(name).name
+    shown = ', '.join(shown_name(name) for name in problems[:6]) + (', ...' if len(problems) > 6 else '')
     command = f'download_depot {game["steam_appid"]} {pinned["depot_id"]} {pinned["manifest"]}'
+    depot = f'depot_{pinned["depot_id"]}'
     return (f'error: the Linux binaries in {config["linux_root"]} are not the release this checkout supports '
             f'(changed: {shown}; a newer release needs its roots ported with tools/port_roots.py). '
             f'Get the supported release: open '
             f'steam://open/console, type "{command}", wait for "Depot download complete", then build again '
-            f'(./setup.sh takes linux_root from config/local.json first: pass it the downloaded depot_{pinned["depot_id"]} '
-            f'folder as its second argument). P2_ANY_DEPOT=1 skips this check.\n')
+            f'(./setup.sh takes linux_root from config/local.json first: pass it the downloaded {depot} '
+            f'folder as its second argument). If the same files are still reported after that download, the folder '
+            f'probably holds a stale or damaged copy: quit Steam, move the {depot} folder and the '
+            f'state_{game["steam_appid"]}_{pinned["depot_id"]}.patch file next to it out of the way, and download again. '
+            f'P2_ANY_DEPOT=1 skips this check.\n')
 
 
 def prep_problem(config, prep_dir):
@@ -131,7 +142,14 @@ def prep_problem(config, prep_dir):
                 f'run python3 tools/gameprep.py --game {games.profile(config)["name"]} first\n')
     hashes = {e['depot_path']: e['sha256'] for e in entries if 'depot_path' in e}
     problems, pinned = depot_mismatch(config, hashes, entries[0].get('tool'))
-    return depot_message(config, problems, pinned) if problems else None
+    if not problems:
+        return None
+    # The hashes are those of the files prepared then, maybe from another folder than
+    # linux_root today: name the preparation, and gameprep.py checks the current folder.
+    shown = ', '.join(Path(name).name for name in problems[:6]) + (', ...' if len(problems) > 6 else '')
+    return (f'error: {prep_dir} was prepared from Linux binaries that are not the release this checkout supports '
+            f'(changed: {shown}): run python3 tools/gameprep.py --game {games.profile(config)["name"]} again; '
+            f'it checks the binaries in {config["linux_root"]}\n')
 
 
 def main():
@@ -151,7 +169,7 @@ def main():
     if not os.environ.get('P2_ANY_DEPOT'):
         problems, pinned = depot_mismatch(config, hashes, args.tool)
         if problems:
-            parser.exit(1, depot_message(config, problems, pinned))
+            parser.exit(1, depot_message(config, problems, pinned, hashes, args.tool))
     args.out.mkdir(parents=True, exist_ok=True)
     # The record of what was prepared goes away first and comes back once elfprep
     # succeeded: an interrupted preparation never passes prep_problem().

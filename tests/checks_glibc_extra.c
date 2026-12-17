@@ -10,10 +10,19 @@
 #define DATA 0x20014000u
 
 static uint32_t next_data;
-static uint32_t put(const void *bytes, uint32_t size) {
+static uint32_t reserve(uint32_t size) {
     uint32_t address = next_data; next_data += (size + 15) & ~15u;
     assert(next_data <= 0x20020000u);
+    return address;
+}
+static uint32_t put(const void *bytes, uint32_t size) {
+    uint32_t address = reserve(size);
     memcpy(GPTR(address), bytes, size);
+    return address;
+}
+static uint32_t zeroed(uint32_t size) {
+    uint32_t address = reserve(size);
+    memset(GPTR(address), 0, size);
     return address;
 }
 static uint32_t str(const char *s) { return put(s, (uint32_t)strlen(s) + 1); }
@@ -37,7 +46,7 @@ RT_CHECK(glibc_extra_strings) {
     assert(!strcmp(GPTR(call("__xpg_basename", 1, 0)), "."));
     assert(!strcmp(GPTR(call("__xpg_basename", 1, str("name"))), "name"));
 
-    uint32_t buffer = put("", 64), tiny = put("", 4);
+    uint32_t buffer = zeroed(64), tiny = zeroed(4);
     assert(call("__xpg_strerror_r", 3, 2, buffer, 64) == 0 && !strcmp(GPTR(buffer), "No such file or directory"));
     assert(call("__xpg_strerror_r", 3, 2, tiny, 4) == 34 && !strcmp(GPTR(tiny), "No "));   // ERANGE, tronqué
     assert(call("__xpg_strerror_r", 3, 9999, buffer, 64) == 22 && !strcmp(GPTR(buffer), "Unknown error 9999"));
@@ -111,7 +120,7 @@ RT_CHECK(glibc_extra_signal_and_valloc) {
 
 RT_CHECK(glibc_extra_dladdr_outside_modules) {
     next_data = DATA;
-    uint32_t info = put("", 16);
+    uint32_t info = zeroed(16);
     assert(call("dladdr", 2, 0x1000u, info) == 0);       // sous tous les modules
     assert(call("backtrace", 2, info, 0) == 0);
     W32(STACK + 8, 0);
@@ -135,16 +144,16 @@ RT_CHECK(glibc_extra_math_and_wide) {
     rt_cpu_reset(&c); c.esp = STACK; rt_call(&c, rt_dynamic_import("wcstoll"), RT_RETURN_SENTINEL);
     assert(((uint64_t)c.edx << 32 | c.eax) == UINT64_C(123456789012));   // au-delà de 32 bits
 
-    uint32_t dst = put("", 64), src = put("a\0\0\0b\0\0\0\0\0\0\0", 12);
+    uint32_t dst = zeroed(64), src = put("a\0\0\0b\0\0\0\0\0\0\0", 12);
     assert(call("__wcsncpy_chk", 4, dst, src, 4, 16) == dst && R32(dst) == 'a' && R32(dst + 4) == 'b' && R32(dst + 12) == 0);
     assert(call("__wcscat_chk", 3, dst, src, 16) == dst && R32(dst + 8) == 'a' && R32(dst + 16) == 0);
-    uint32_t narrow = put("", 8);
+    uint32_t narrow = zeroed(8);
     assert(call("__wcstombs_chk", 4, narrow, src, 8, 8) == 2 && !strcmp(GPTR(narrow), "ab"));
-    uint32_t text = put("", 32), format = put("%\0\0\0d\0\0\0\0\0\0\0", 12);
+    uint32_t text = zeroed(32), format = put("%\0\0\0d\0\0\0\0\0\0\0", 12);
     W32(STACK, text); W32(STACK + 4, 8); W32(STACK + 8, 1); W32(STACK + 12, 8); W32(STACK + 16, format); W32(STACK + 20, 42);
     rt_cpu_reset(&c); c.esp = STACK; rt_call(&c, rt_dynamic_import("__swprintf_chk"), RT_RETURN_SENTINEL);
     assert(c.eax == 2 && R32(text) == '4' && R32(text + 4) == '2' && R32(text + 8) == 0);
-    uint32_t copy = put("", 8);
+    uint32_t copy = zeroed(8);
     assert(call("__stpcpy_chk", 3, copy, str("abc"), 8) == copy + 3 && !strcmp(GPTR(copy), "abc"));
 }
 
@@ -155,12 +164,12 @@ RT_CHECK(glibc_extra_time_terminal_threads) {
     W32(request + 4, 1000000000u);
     assert(call("nanosleep", 2, request, 0) == UINT32_MAX);    // tv_nsec hors bornes : EINVAL
     assert(call("sleep", 1, 0) == 0);
-    uint32_t tms = put("", 16);
+    uint32_t tms = zeroed(16);
     uint32_t ticks = call("times", 1, tms);
     assert(ticks > 0 && R32(tms + 4) == 0);
     int fds[2]; assert(!pipe(fds));
     assert(call("isatty", 1, fds[0]) == 0);
-    assert(call("tcgetattr", 2, fds[0], put("", 64)) == UINT32_MAX);   // ENOTTY sur un tube
+    assert(call("tcgetattr", 2, fds[0], zeroed(64)) == UINT32_MAX);   // ENOTTY sur un tube
     close(fds[0]); close(fds[1]);
     assert(!strcmp(GPTR(call("ctermid", 1, 0)), "/dev/tty"));
     assert(call("pthread_setname_np", 2, 0x12345678u, str("a-name-longer-than-15")) == 34);   // ERANGE

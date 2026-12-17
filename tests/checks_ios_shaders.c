@@ -99,3 +99,10 @@ RT_CHECK(essl3_unwritten_vertex_outputs_are_initialized) {
     assert(out && !strstr(out, "_gl4es_FrontColor = "));
     free(out);
 }
+
+// #version directive on the last line, with no newline: nothing follows it, so
+// there is no main to rewrite (the old code ran strlen(NULL)).
+RT_CHECK(essl3_version_directive_without_newline) {
+    assert(!rt_essl1_to_essl3("#version 100", 0, 0));
+    assert(!rt_essl1_to_essl3("#version 100", 1, 1));
+}
