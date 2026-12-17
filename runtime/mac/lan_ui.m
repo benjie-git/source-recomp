@@ -163,58 +163,6 @@ static int host_udp_ready(const char *host, int port) {
     return ready;
 }
 
-// Parsed A2S_INFO player count of the host's listen server. Used to close the
-// LAN window once the joining player has finished loading and connected.
-static int host_udp_players(const char *host, int port) {
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) { freeaddrinfo(res); return -1; }
-    struct timeval tv = {0, 50000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr = ((const struct sockaddr_in *)res->ai_addr)->sin_addr;
-    freeaddrinfo(res);
-    static const unsigned char query[] = {
-        0xff, 0xff, 0xff, 0xff, 'T', 'S', 'o', 'u', 'r', 'c', 'e', ' ',
-        'E', 'n', 'g', 'i', 'n', 'e', ' ', 'Q', 'u', 'e', 'r', 'y', 0
-    };
-    unsigned char reply[512];
-    sendto(fd, query, sizeof(query), 0, (const struct sockaddr *)&addr, sizeof(addr));
-    ssize_t n = recv(fd, reply, sizeof(reply), 0);
-    if (n >= 9 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff && reply[4] == 'A') {
-        unsigned char challenged[sizeof(query) + 4];
-        memcpy(challenged, query, sizeof(query));
-        memcpy(challenged + sizeof(query), reply + 5, 4);
-        sendto(fd, challenged, sizeof(challenged), 0, (const struct sockaddr *)&addr, sizeof(addr));
-        n = recv(fd, reply, sizeof(reply), 0);
-    }
-    int players = -1;
-    if (n >= 5 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff &&
-        reply[4] == 'I') {
-        size_t p = 6; // header + 'I' + protocol
-        int strings = 0;
-        while (strings < 4 && p < (size_t)n) {
-            while (p < (size_t)n && reply[p]) ++p;
-            if (p >= (size_t)n) break;
-            ++p;
-            ++strings;
-        }
-        if (strings == 4 && p + 3 <= (size_t)n) {
-            p += 2; // server id (short)
-            players = reply[p];
-        }
-    }
-    close(fd);
-    return players;
-}
-
 @interface P2MacJoinEntry : NSObject
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *address;
@@ -277,8 +225,6 @@ static int host_udp_players(const char *host, int port) {
 @property (nonatomic) BOOL hosting;
 @property (nonatomic) BOOL preparingHost;
 @property (nonatomic) BOOL waitingForClient;
-@property (nonatomic) BOOL waitingForJoinerConnect;
-@property (nonatomic) NSTimeInterval nextConnectCheck;
 @property (nonatomic, copy) NSString *pendingMapName;
 @property (nonatomic, copy) NSString *pendingMapDisplay;
 @property (nonatomic) BOOL pendingMapIsBuiltin;
@@ -1268,8 +1214,6 @@ static void set_host_error(NSString *title, NSString *message) {
     self.statusLabel.stringValue = [NSString stringWithFormat:
         @"Starting %@ (LAN UDP %d). Waiting for the other player to finish loading…",
         display.length ? display : @"map", RT_LAN_UDP_PORT_DEFAULT];
-    self.waitingForJoinerConnect = YES;
-    self.nextConnectCheck = NSDate.date.timeIntervalSinceReferenceDate + 0.5;
     [self updateJoinAvailability];
     [self updateSummary];
 }
@@ -1300,7 +1244,6 @@ static void set_host_error(NSString *title, NSString *message) {
     }
     self.hosting = NO;
     self.waitingForClient = NO;
-    self.waitingForJoinerConnect = NO;
     self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
@@ -1374,23 +1317,9 @@ static void set_host_error(NSString *title, NSString *message) {
             self.waitingForClient = NO;
             [self startHostedMap];
             [self updateSummary];
+            if (!self.hosting && self.panel.isVisible) [self hidePanel];
         } else {
             [self closeTransferServerAfterDelivery];
-        }
-    }
-    if (self.waitingForJoinerConnect) {
-        if (!self.panel.isVisible) {
-            self.waitingForJoinerConnect = NO;
-        } else {
-            NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
-            if (now >= self.nextConnectCheck) {
-                self.nextConnectCheck = now + 0.5;
-                const char *ip = self.localIP.length ? self.localIP.UTF8String : "127.0.0.1";
-                if (host_udp_players(ip, RT_LAN_UDP_PORT_DEFAULT) >= 2) {
-                    self.waitingForJoinerConnect = NO;
-                    [self hidePanel];
-                }
-            }
         }
     }
 }

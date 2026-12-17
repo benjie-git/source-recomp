@@ -819,14 +819,7 @@ static NSString *size_text(uint64_t bytes) {
         }
     }
     if (first == NSNotFound) return;
-    if (_library.maps[first].source == RT_LAN_MAP_BUILTIN) {
-        const rt_lan_map *m = &_library.maps[first];
-        NSString *mapName = [NSString stringWithUTF8String:m->name];
-        NSString *mapDisplay = m->title[0] ? [NSString stringWithUTF8String:m->title] : mapName;
-        [self beginHostingBuiltinMap:mapName display:mapDisplay];
-        return;
-    }
-    [self beginHostingWorkshopMapsWithCount:count];
+    [self beginHostingMapsWithCount:count];
 }
 
 - (BOOL)queueConsoleCommand:(const char *)name arg:(const char *)arg {
@@ -864,57 +857,7 @@ static NSString *size_text(uint64_t bytes) {
     return ok;
 }
 
-- (void)beginHostingBuiltinMap:(NSString *)mapName display:(NSString *)mapDisplay {
-    if (self.hosting || !mapName.length) return;
-    char ip[64] = "0.0.0.0";
-    if (rt_lan_local_ip(ip, sizeof(ip)) < 0 || !strcmp(ip, "0.0.0.0")) {
-        self.hostStatusLabel.text = @"Cannot host: no LAN IPv4 address found.";
-        [self updateHostSummary];
-        return;
-    }
-    self.hostLocalIP = [NSString stringWithUTF8String:ip];
-    char codebuf[16] = "";
-    rt_lan_generate_pairing_code(codebuf, sizeof(codebuf));
-    self.pairingCode = [NSString stringWithUTF8String:codebuf];
-    const rt_ios_game *game = rt_ios_current_game();
-    const rt_game_profile *profile = game->profile;
-    rt_paths_install_client_dll_stub(profile->mod);
-    NSString *serviceName = [NSString stringWithFormat:@"Portal 2 — %@", UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad"];
-    self.publishedHostName = serviceName;
-    NSNetService *service = [[NSNetService alloc] initWithDomain:@"local." type:@"_p2coop._tcp." name:serviceName port:RT_LAN_UDP_PORT_DEFAULT];
-    NSDictionary *txt = @{
-        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
-        @"game": [[NSString stringWithUTF8String:profile->name] dataUsingEncoding:NSUTF8StringEncoding],
-        @"mod": [[NSString stringWithUTF8String:profile->mod] dataUsingEncoding:NSUTF8StringEncoding],
-        @"state": [@"hosting" dataUsingEncoding:NSUTF8StringEncoding],
-        @"map": [mapDisplay dataUsingEncoding:NSUTF8StringEncoding],
-        @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
-        @"ip": [self.hostLocalIP dataUsingEncoding:NSUTF8StringEncoding],
-        @"builtin": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
-    };
-    NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
-    if (txtData) [service setTXTRecordData:txtData];
-    service.delegate = self;
-    [service scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    [service publish];
-    self.hostService = service;
-    self.hosting = YES;
-    self.httpPort = 0;
-    [self updateJoinAvailability];
-    fprintf(stderr, "[lan] hosting built-in co-op map %s as %s (%s, UDP %d)\n",
-            mapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String, RT_LAN_UDP_PORT_DEFAULT);
-    BOOL queued = [self queueHostMapCommands:mapName];
-    if (!queued) {
-        [self stopHosting];
-        self.hostStatusLabel.text = @"Could not queue host console commands (queue full).";
-        [self updateHostSummary];
-    } else {
-        [self endHostingAfterMapStartWithDisplay:mapDisplay];
-        if (self.panelOpen && !atomic_load(&_joining)) [self hidePanel];
-    }
-}
-
-- (void)beginHostingWorkshopMapsWithCount:(size_t)count {
+- (void)beginHostingMapsWithCount:(size_t)count {
     if (self.hosting || !count) return;
     rt_lan_map *selected = calloc(count, sizeof(*selected));
     if (!selected) return;
@@ -928,6 +871,7 @@ static NSString *size_text(uint64_t bytes) {
     NSString *mapName = [NSString stringWithUTF8String:selected[0].name];
     NSString *hostMapName = [NSString stringWithUTF8String:host_map_name];
     NSString *mapDisplay = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
+    BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
     NSString *modRoot = [self hostModRoot];
     NSString *hostName = UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad";
     rt_lan_limits limits;
@@ -1032,13 +976,20 @@ static NSString *size_text(uint64_t bytes) {
     self.waitingForClient = YES;
     self.pendingMapName = hostMapName;
     self.pendingMapDisplay = mapDisplay;
-    fprintf(stderr, "[lan] hosting Workshop map %s as %s (%s:%d, HTTP %d)\n",
+    fprintf(stderr, "[lan] hosting %s map %s as %s (%s:%d, HTTP %d)\n",
+            builtin ? "built-in" : "Workshop",
             hostMapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String,
             RT_LAN_UDP_PORT_DEFAULT, self.httpPort);
-    self.hostStatusLabel.text = [NSString stringWithFormat:
-        @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device and enter the pairing code; the level then starts and the HTTP server closes.",
-        mapDisplay, self.hostLocalIP, self.httpPort, self.manifest.file_count,
-        size_text(self.manifest.total_bytes)];
+    if (builtin) {
+        self.hostStatusLabel.text = [NSString stringWithFormat:
+            @"Waiting for a client to join %@ on %@:%d.\nBuilt-in co-op level: both devices already have the game data, so no files are sent. Tap Download & Join on the other device and enter the pairing code; the level then starts.",
+            mapDisplay, self.hostLocalIP, self.httpPort];
+    } else {
+        self.hostStatusLabel.text = [NSString stringWithFormat:
+            @"Waiting for a client to download %@ on %@:%d.\nAvailable: %zu files, %@. Tap Download & Join on the other device and enter the pairing code; the level then starts and the HTTP server closes.",
+            mapDisplay, self.hostLocalIP, self.httpPort, self.manifest.file_count,
+            size_text(self.manifest.total_bytes)];
+    }
     [self updateHostSummary];
     // Keep the Host panel open while waiting for the joining device to
     // download the map; tick hides it once the map starts.
