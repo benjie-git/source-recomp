@@ -34,7 +34,6 @@ static uint64_t next_query, next_lookup;
 
 void rt_input_nudge_mouse(void);   // runtime/sdl_input.c
 int rt_ios_game_ui_visible(void) { return ui_visible; }
-static uint32_t guest_text(const char *text);
 
 // Diagnostics visibles dans la console de développement du jeu (ConMsg, dans
 // libtier0.so) et toujours dans stderr. ConMsg est une fonction variadique
@@ -50,7 +49,7 @@ void rt_ios_log(const char *fmt, ...) {
     const GuestModule *tier0 = c ? rt_find_module("libtier0.so") : NULL;
     uint32_t conmsg = tier0 ? rt_module_symbol(tier0, "_Z6ConMsgPKcz") : 0;
     if (!conmsg) return;
-    uint32_t line = guest_text(text), spec = guest_text("%s");
+    uint32_t line = rt_console_guest_text(text), spec = rt_console_guest_text("%s");
     if (line && spec) {
         uint32_t args[2] = {spec, line};
         rt_invoke(c, conmsg, args, 2);

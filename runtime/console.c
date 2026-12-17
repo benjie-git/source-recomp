@@ -113,7 +113,7 @@ static int pop_line(char *line, size_t size) {
 // ---- ICvar / ConCommand helpers ------------------------------------------
 static uint32_t icvar;            // 0: not looked up yet (retry on next call)
 
-static uint32_t guest_text(const char *text) {
+uint32_t rt_console_guest_text(const char *text) {
     uint32_t address = rt_alloc((uint32_t)strlen(text) + 1);
     if (address) memcpy(GPTR(address), text, strlen(text) + 1);
     return address;
@@ -126,7 +126,7 @@ uint32_t rt_console_icvar(CPU *c) {
         if (!profile) return 0;
         const GuestModule *vstdlib = rt_find_module("libvstdlib.so");
         uint32_t create = vstdlib ? rt_module_symbol(vstdlib, "CreateInterface") : 0;
-        uint32_t text = create ? guest_text(profile->cvar_interface) : 0;
+        uint32_t text = create ? rt_console_guest_text(profile->cvar_interface) : 0;
         uint32_t args[2] = {text, 0};
         icvar = text ? rt_invoke(c, create, args, 2) : 0;
         rt_free(text);
@@ -139,7 +139,7 @@ uint32_t rt_console_icvar(CPU *c) {
 uint32_t rt_console_find_convar(CPU *c, const char *name) {
     uint32_t cv = rt_console_icvar(c);
     if (!cv) return 0;
-    uint32_t text = guest_text(name);
+    uint32_t text = rt_console_guest_text(name);
     if (!text) return 0;
     uint32_t args[2] = {cv, text};
     const rt_game_profile *profile = rt_game_profile_current();
@@ -157,7 +157,7 @@ const char *rt_console_convar_string(uint32_t convar) {
 }
 
 int rt_console_set_convar(CPU *c, uint32_t convar, const char *value) {
-    uint32_t text = guest_text(value);
+    uint32_t text = rt_console_guest_text(value);
     if (!text) return 0;
     uint32_t args[2] = {convar + 24, text};
     rt_invoke(c, R32(R32(convar + 24)), args, 2);
@@ -183,7 +183,7 @@ int rt_console_execute(CPU *c, const char *line) {
     if (sscanf(line, "%63s", name) != 1 || !name[0] || strlen(line) >= LENGTH) return 0;
     uint32_t cv = rt_console_icvar(c);
     if (!cv) return 0;
-    uint32_t text = guest_text(name);
+    uint32_t text = rt_console_guest_text(name);
     if (!text) return 0;
     uint32_t args[2] = {cv, text};
     const rt_game_profile *profile = rt_game_profile_current();

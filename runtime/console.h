@@ -20,6 +20,8 @@ void rt_console_clear(void);
 // Returns the number removed.
 int rt_console_cancel_command(const char *name);
 
+// Copy a host string into guest memory for console/ICvar calls.
+uint32_t rt_console_guest_text(const char *text);
 // ICvar helpers (libvstdlib.so, game profile slots). Return 0 when the
 // interface/command is not ready yet or fails validation.
 uint32_t rt_console_icvar(CPU *c);
