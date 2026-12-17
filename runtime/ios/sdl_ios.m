@@ -217,9 +217,28 @@ static BOOL presses_suppress_text(NSSet<UIPress *> *presses) {
 @end
 static P2HardwareTextInput *hardware_text_field;
 static int text_field_focus_state = -1;   // -1 unknown, 0 not focused, 1 focused
+static int external_text_input_focused;
 static _Atomic int keyboard_focus_requested;
 static _Atomic Uint64 uikit_keyboard_ms;
 static _Atomic int keyboard_was_present;
+// Find the window's current first responder without relying on private API.
+static UIView *first_responder_in(UIView *view) {
+    if (view.isFirstResponder) return view;
+    for (UIView *sub in view.subviews) {
+        UIView *found = first_responder_in(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+// A UIKit text field that becomes first responder (a dialog field, the LAN
+// pairing code field...) must edit directly with hardware keys instead of
+// being routed through P2HardwareTextInput, which would steal first responder
+// and push the characters to SDL. True while a UIKit text input other than our
+// hidden field is active.
+static BOOL external_text_input_active(UIWindow *window, UIView *owner) {
+    UIView *responder = first_responder_in(window);
+    return responder && responder != owner && [responder conformsToProtocol:@protocol(UIKeyInput)];
+}
 static void sync_hardware_keyboard(SDL_Window *window) {
     if (!window) return;
     SDL_SysWMinfo info;
@@ -242,6 +261,7 @@ static void sync_hardware_keyboard(SDL_Window *window) {
         atomic_store(&keyboard_was_present, 0);
         atomic_store(&keyboard_focus_requested, 0);
         text_field_focus_state = -1;
+        external_text_input_focused = 0;
         return;
     }
     if (!atomic_load(&keyboard_was_present)) {
@@ -267,7 +287,18 @@ static void sync_hardware_keyboard(SDL_Window *window) {
         [uiwindow addSubview:hardware_text_field];
         atomic_store(&keyboard_focus_requested, 1);
     }
-    if (atomic_exchange(&keyboard_focus_requested, 0) && !hardware_text_field.isFirstResponder) {
+    BOOL external = external_text_input_active(uiwindow, hardware_text_field);
+    if (external != external_text_input_focused) {
+        external_text_input_focused = external;
+        if (external) {
+            if (hardware_text_field.isFirstResponder) [hardware_text_field resignFirstResponder];
+        } else {
+            atomic_store(&keyboard_focus_requested, 1);   // regain text input after the UIKit field
+        }
+    }
+    if (external) {
+        atomic_store(&keyboard_focus_requested, 0);   // a UIKit text field owns the keyboard
+    } else if (atomic_exchange(&keyboard_focus_requested, 0) && !hardware_text_field.isFirstResponder) {
         hardware_text_field.hidden = NO;
         [hardware_text_field becomeFirstResponder];
     }
