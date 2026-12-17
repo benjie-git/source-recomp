@@ -1,4 +1,5 @@
-// Tas invité (malloc/free/realloc des imports libc) dans 0x80000000-0xc0000000.
+// Tas invité (malloc/free/realloc des imports libc) dans 0x80000000-0xdf000000
+// (HEAP_END, environ 1,5 Gio).
 // Métadonnées hors de la mémoire invitée : un débordement invité ne peut pas
 // corrompre l'allocateur.
 // - petits blocs (<= 16 Kio) : classes de taille, listes libres par classe,

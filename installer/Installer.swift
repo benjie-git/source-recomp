@@ -544,12 +544,12 @@ struct GameRow: View {
                                          valid: game.isGameFolder) { model.setGame(game, $0) }
                         }
                     }
-                    if s.linux == nil {
-                        Button("Choose Linux binaries…") {
-                            model.choose("Choose the depot_\(game.linuxDepot) folder of the Linux binaries",
-                                         expected: game.linuxFiles[0], valid: game.isLinuxDepot) { model.setLinux(game, $0) }
-                        }
+                    // Also once found: a stale or damaged depot folder (#80) can be replaced by another copy.
+                    Button(s.linux == nil ? "Choose Linux binaries…" : "Change Linux binaries…") {
+                        model.choose("Choose the depot_\(game.linuxDepot) folder of the Linux binaries",
+                                     expected: game.linuxFiles[0], valid: game.isLinuxDepot) { model.setLinux(game, $0) }
                     }
+                    .disabled(model.phase == .installing)   // setup.sh already has its folder
                 }
                 if game.mapCompiler != nil, s.ready {
                     let available = game.hasMapCompiler(s.linux)

@@ -98,6 +98,14 @@ class GamePrepTests(unittest.TestCase):
                 self.assertEqual(problems, ['bin/linux32/engine.so'])
                 message = gameprep.depot_message(config, problems, info)
                 self.assertIn('changed: engine.so;', message)
+                # With the hashes, a report tells an older release from a damaged copy (#80),
+                # and says how to replace a copy that a new download did not repair.
+                hashes = gameprep.module_hashes(config, modules)
+                detailed = gameprep.depot_message(config, problems, info, hashes)
+                self.assertIn(f'changed: engine.so [sha256 {sha(b"updated by Valve")[:8]}, '
+                              f'expected {sha(b"old")[:8]}];', detailed)
+                self.assertIn('state_620_661.patch', detailed)
+                self.assertTrue(detailed.startswith('error: ') and detailed.count('\n') == 1)
                 self.assertIn('download_depot 620 661 123', message)
                 self.assertTrue(message.startswith('error: ') and message.count('\n') == 1)
             # Games without a pinned release are not checked.
@@ -125,7 +133,13 @@ class GamePrepTests(unittest.TestCase):
                 (prep / 'plan.json').write_text(json.dumps([dict(entry, sha256=sha)]))
                 self.assertIsNone(gameprep.prep_problem(config, prep))
                 (prep / 'plan.json').write_text(json.dumps([dict(entry, sha256='0' * 64)]))
-                self.assertIn('download_depot 620 661 123', gameprep.prep_problem(config, prep))
+                # The prepared files may come from another folder than linux_root today:
+                # the error names the preparation and gameprep.py, not the current depot.
+                problem = gameprep.prep_problem(config, prep)
+                self.assertIn(f'{prep} was prepared from Linux binaries', problem)
+                self.assertIn('changed: engine.so', problem)
+                self.assertIn('tools/gameprep.py --game portal2 again', problem)
+                self.assertNotIn('state_620_661.patch', problem)
                 environ['P2_ANY_DEPOT'] = '1'
                 self.assertIsNone(gameprep.prep_problem(config, prep))
             self.assertIsNone(gameprep.prep_problem({'linux_root': str(root), 'game': 'hl2'}, prep))

@@ -10,15 +10,24 @@
 #define DATA 0x20014000u  // 0x20014000-0x20020000 : données de ces checks
 
 static uint32_t next_data;
-static uint32_t put(const void *bytes, uint32_t size) {
+static uint32_t reserve(uint32_t size) {
     uint32_t address = next_data; next_data += (size + 15) & ~15u;
     assert(next_data <= 0x20020000u);
+    return address;
+}
+static uint32_t put(const void *bytes, uint32_t size) {
+    uint32_t address = reserve(size);
     memcpy(GPTR(address), bytes, size);
+    return address;
+}
+static uint32_t zeroed(uint32_t size) {
+    uint32_t address = reserve(size);
+    memset(GPTR(address), 0, size);
     return address;
 }
 static uint32_t str(const char *s) { return put(s, (uint32_t)strlen(s) + 1); }
 static uint32_t wstr(const char *s) {  // UTF-32 Linux depuis de l'ASCII
-    uint32_t n = (uint32_t)strlen(s) + 1, address = put("", 4 * n);
+    uint32_t n = (uint32_t)strlen(s) + 1, address = reserve(4 * n);
     for (uint32_t i = 0; i < n; ++i) W32(address + 4 * i, (uint8_t)s[i]);
     return address;
 }
@@ -77,7 +86,7 @@ RT_CHECK(libc_rest_strerror_r_is_gnu) {
 
 RT_CHECK(libc_rest_realpath_chk_aborts_on_small_buffer) {
     next_data = DATA;
-    uint32_t path = str("/"), out = put("", 4096);
+    uint32_t path = str("/"), out = zeroed(4096);
     // Taille suffisante : délègue à realpath (vue fusionnée du runtime).
     pid_t pid = fork();
     if (!pid) {
@@ -92,7 +101,7 @@ RT_CHECK(libc_rest_realpath_chk_aborts_on_small_buffer) {
 
 RT_CHECK(libc_rest_swscanf_wide_formats) {
     next_data = DATA;
-    uint32_t i = put("\0\0\0\0", 4), f = put("\0\0\0\0", 4), w = put("", 64), n = put("\0\0\0\0", 4);
+    uint32_t i = put("\0\0\0\0", 4), f = put("\0\0\0\0", 4), w = zeroed(64), n = put("\0\0\0\0", 4);
     uint32_t r = call("__isoc99_swscanf", 6, wstr(" 42 2.5 mot"), wstr("%d %f %ls%n"), i, f, w, n);
     float value; memcpy(&value, GPTR(f), 4);
     assert(r == 3 && R32(i) == 42 && value == 2.5f && R32(n) == 11);
@@ -107,7 +116,7 @@ RT_CHECK(libc_rest_fscanf_on_guest_stream) {
     int fd = mkstemp(path); assert(fd >= 0);
     assert(write(fd, "7 eight 9", 9) == 9); close(fd);
     uint32_t stream = call("fopen", 2, str(path), str("r")); assert(stream);
-    uint32_t a = put("\0\0\0\0", 4), word = put("", 16), b = put("\0\0\0\0", 4);
+    uint32_t a = put("\0\0\0\0", 4), word = zeroed(16), b = put("\0\0\0\0", 4);
     assert(call("__isoc99_fscanf", 4, stream, str("%d %s"), a, word) == 2);
     assert(R32(a) == 7 && !strcmp(GPTR(word), "eight"));
     assert(call("__isoc99_fscanf", 3, stream, str("%d"), b) == 1 && R32(b) == 9);

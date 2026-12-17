@@ -461,5 +461,7 @@ static const char *write_path(const char *path,int preserve_existing,int follow_
 static char program_name[64]="portal2_linux";
 void rt_paths_set_program(const char *name) { snprintf(program_name,sizeof(program_name),"%s",name); }
 const char *rt_program_path(void) {
-    char *result=buffer();snprintf(result,PATH_MAX,"%s/%s",game_root,program_name);return result;
+    char *result=buffer(); int count=snprintf(result,PATH_MAX,"%s/%s",game_root,program_name);
+    if(count<0 || count>=PATH_MAX){errno=ENAMETOOLONG;return NULL;}
+    return result;
 }
