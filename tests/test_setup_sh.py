@@ -71,7 +71,7 @@ class GameDetectionTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'')
 
-    def install_portal2(self, depot=True):
+    def install_portal2(self, depot=True, windows=True):
         game = self.steam / 'steamapps/common/Portal 2'
         self.touch(game / 'portal2/pak01_dir.vpk', game / 'platform/x')
         item = game / 'portal2_dlc2/scripts/editoritems.txt'
@@ -80,6 +80,10 @@ class GameDetectionTests(unittest.TestCase):
         if depot:
             linux = self.steam / 'steamapps/content/app_620/depot_661'
             self.touch(linux / 'bin/linux32/engine.so', linux / 'portal2/bin/linux32/server.so')
+            if windows:
+                win = self.steam / 'steamapps/content/app_620/depot_624/portal2/bin'
+                self.touch(win / 'client.dll')
+                (win / 'client.dll').write_bytes(b'PE')
         return game
 
     def install_portal1(self, depot=True):
@@ -162,6 +166,35 @@ class GameDetectionTests(unittest.TestCase):
         result = self.detect()
         self.assert_builds(result, 'hl2')
         self.assertIn('Portal 2 skipped: incomplete game data', result.stderr)
+
+    def test_portal2_needs_the_windows_client_dll(self):
+        self.install_portal2(windows=False)
+        result = self.detect('--game', 'portal2')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('portal2/bin/client.dll', result.stderr)
+        self.assertIn('download_depot 620 624', result.stderr)
+
+    def test_portal2_without_client_dll_is_skipped_for_other_games(self):
+        self.install_portal2(windows=False)
+        self.install_hl2()
+        result = self.detect()
+        self.assert_builds(result, 'hl2')
+        self.assertIn('Portal 2 skipped', result.stderr)
+        self.assertIn('download_depot 620 624', result.stderr)
+
+    def test_portal2_game_folder_with_client_dll_needs_no_windows_depot(self):
+        game = self.install_portal2(windows=False)
+        (game / 'portal2/bin').mkdir(parents=True, exist_ok=True)
+        (game / 'portal2/bin/client.dll').write_bytes(b'PE')
+        result = self.detect('--game', 'portal2')
+        self.assert_builds(result, 'portal2')
+        self.assertNotIn('download_depot 620 624', result.stderr)
+
+    def test_windows_client_dll_depot_is_found_and_shown(self):
+        self.install_portal2()
+        result = self.detect('--game', 'portal2')
+        self.assert_builds(result, 'portal2')
+        self.assertIn(f"Windows client.dll: {self.steam / 'steamapps/content/app_620/depot_624'}", result.stdout)
 
     def test_every_installed_game_is_built(self):
         self.install_portal2()
@@ -490,7 +523,7 @@ class SetupConfigTests(unittest.TestCase):
             return json.loads(path.read_text())
 
     def test_each_game_gets_its_own_ios_bundle_id(self):
-        both = ('portal2', '/p2', '/p2l', '/p2.dylib', 'hl2', '/hl2', '/hl2l', '/hl2.dylib')
+        both = ('portal2', '/p2', '/p2l', '/p2.dylib', '/p2w', 'hl2', '/hl2', '/hl2l', '/hl2.dylib', '')
         config = self.write_config(None, 'ABCDE12345', *both)
         self.assertEqual(config['ios_bundle_id'], 'local.portal2recomp.abcde12345')
         self.assertEqual(config['games']['hl2']['ios_bundle_id'], 'local.hl2recomp.abcde12345')
@@ -498,7 +531,7 @@ class SetupConfigTests(unittest.TestCase):
         config = self.write_config({'ios_bundle_id': 'my.portal2', 'games': {'hl2': {'ios_bundle_id': 'my.hl2'}}},
                                    'ABCDE12345', *both)
         self.assertEqual((config['ios_bundle_id'], config['games']['hl2']['ios_bundle_id']), ('my.portal2', 'my.hl2'))
-        config = self.write_config({}, 'ABCDE12345', *both[4:])
+        config = self.write_config({}, 'ABCDE12345', *both[5:])
         self.assertNotIn('ios_bundle_id', config)
         self.assertEqual(config['games']['hl2']['ios_bundle_id'], 'local.hl2recomp.abcde12345')
         # Without --ios (no team), no identifier is written.
@@ -507,8 +540,18 @@ class SetupConfigTests(unittest.TestCase):
         self.assertNotIn('ios_bundle_id', config['games']['hl2'])
 
 
+    def test_windows_client_dll_depot_path_is_recorded(self):
+        config = self.write_config(None, '', 'portal2', '/p2', '/p2/depot_661', '/p2.dylib', '/p2/depot_624')
+        self.assertEqual(config['windows_root'], '/p2/depot_624')
+        # A later run without depot 624 drops the stale path.
+        config = self.write_config(config, '', 'portal2', '/p2', '/p2/depot_661', '/p2.dylib', '')
+        self.assertNotIn('windows_root', config)
+        # Other games never had one: their section stays without it.
+        config = self.write_config(None, '', 'hl2', '/hl2', '/hl2/depot_224', '/hl2.dylib', '')
+        self.assertNotIn('windows_root', config.get('games', {}).get('hl2', {}))
+
     def test_mel_keeps_its_real_folder_beside_its_links(self):
-        mel = ('mel', '/mel', '/mell', '/mel.dylib')
+        mel = ('mel', '/mel', '/mell', '/mel.dylib', '')
         with mock.patch.dict(os.environ, {'P2_SETUP_MEL_LINKS': '/links'}):
             config = self.write_config(None, '', *mel)
         self.assertEqual((config['games']['mel']['game_root'], config['games']['mel']['game_links']), ('/mel', '/links'))

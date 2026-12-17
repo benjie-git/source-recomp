@@ -533,7 +533,6 @@ void rt_atexit_clear(size_t index);
 #define RT_RETURN_SENTINEL 0xfffffff0u
 
 int rt_paths_init(const char *game, const char *linux, const char *user);
-int rt_paths_install_client_dll_stub(const char *mod);
 const char *rt_read_path(const char *path);
 int rt_is_proc_path(const char *path);
 const char *rt_proc_path(const char *path);          // NULL + errno si non émulé

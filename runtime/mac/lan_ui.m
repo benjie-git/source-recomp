@@ -1018,7 +1018,6 @@ static void set_host_error(NSString *title, NSString *message) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2MacLanManager *strong = weakSelf;
         if (!strong) { free(selected); return; }
-        rt_paths_install_client_dll_stub(profileMod.UTF8String);
         rt_lan_limits limits;
         rt_lan_default_limits(&limits);
         char err[256] = "";
@@ -1846,7 +1845,6 @@ static int join_cancel_cb(void *ctx) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2MacLanManager *strong = weakSelf;
         if (!strong) return;
-        rt_paths_install_client_dll_stub(expectMod.UTF8String);
         rt_lan_limits limits;
         rt_lan_default_limits(&limits);
         rt_lan_client_options opt;

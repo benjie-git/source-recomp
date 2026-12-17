@@ -96,11 +96,12 @@ fi
 
 # Per game: title, Steam app and depots (tools/games.py), and the
 # Steamworks.NET release whose libsteam_api.dylib has the SDK the game asks for.
-game_info() {  # game id -> TITLE APPID LINUX_DEPOT LINUX_MANIFEST STEAMWORKS_* APP_NAME LOG_NAME
+game_info() {  # game id -> TITLE APPID LINUX_DEPOT LINUX_MANIFEST WINDOWS_DEPOT STEAMWORKS_* APP_NAME LOG_NAME
     LINUX_MANIFEST=   # empty: the current release
+    WINDOWS_DEPOT=    # depot of the Windows client.dll when separate from the game data (Portal 2)
     case "$1" in
     portal2)
-        TITLE="Portal 2"; APPID=620; LINUX_DEPOT=661
+        TITLE="Portal 2"; APPID=620; LINUX_DEPOT=661; WINDOWS_DEPOT=624
         LINUX_MANIFEST=6767451192724244061   # config/game-depot.json: the release the roots were found on
         STEAMWORKS_VERSION=20.1.0
         STEAMWORKS_SHA256="3be79e6bdf53c86210267bf39f46362bb839130896006aec26364c5efc37e314" ;;
@@ -267,9 +268,9 @@ mel_source_dir() {  # configured Mel folder -> the real one, if it is a folder o
     echo "$1"
 }
 
-locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX (empty when not found)
+locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX FOUND_WINDOWS (empty when not found)
     local c incomplete=""
-    FOUND_GAME="${2:-}"; FOUND_LINUX="${3:-}"
+    FOUND_GAME="${2:-}"; FOUND_LINUX="${3:-}"; FOUND_WINDOWS=""
     if [ "$1" = portal2 ]; then
         if [ -z "$FOUND_GAME" ]; then
             for c in "$(config_get portal2 game_root)" "$STEAM_SUPPORT/steamapps/common/Portal 2" "$(find_depot 620 621)"; do
@@ -285,6 +286,12 @@ locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX (em
                 # Complete depots only, as check_game wants them: a partial one must not stop another game.
                 [ -n "$c" ] && [ -f "$c/bin/linux32/engine.so" ] && [ -f "$c/portal2/bin/linux32/server.so" ] \
                     && { FOUND_LINUX="$c"; break; }
+            done
+        fi
+        if [ -n "$FOUND_GAME" ] && [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ]; then
+            for c in "$(config_get portal2 windows_root)" "$(find_depot 620 624)"; do
+                [ -n "$c" ] && [ -f "$c/portal2/bin/client.dll" ] && [ -s "$c/portal2/bin/client.dll" ] \
+                    && { FOUND_WINDOWS="$c"; break; }
             done
         fi
     elif [ "$1" = hl2 ]; then   # Steam install or data depot 221, Linux binaries from depot 224
@@ -349,6 +356,14 @@ check_game() {  # game id -> dies unless FOUND_GAME and FOUND_LINUX are that gam
   'Depot download complete', then re-run (or pass that folder as the second argument)."
         [ -f "$FOUND_LINUX/bin/linux32/engine.so" ] && [ -f "$FOUND_LINUX/portal2/bin/linux32/server.so" ] \
             || die "$FOUND_LINUX does not look like depot 661 (no bin/linux32/engine.so or portal2/bin/linux32/server.so)"
+        if [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ]; then
+            [ -n "$FOUND_WINDOWS" ] || die "Portal 2's Windows client binary (client.dll) not found: LAN co-op and Steam servers check its CRC at signon.
+  open steam://open/console, type: download_depot 620 624, wait for
+  'Depot download complete', then re-run (a Windows Steam install already has
+  portal2/bin/client.dll in its game folder)."
+            [ -f "$FOUND_WINDOWS/portal2/bin/client.dll" ] && [ -s "$FOUND_WINDOWS/portal2/bin/client.dll" ] \
+                || die "$FOUND_WINDOWS does not look like depot 624 (no portal2/bin/client.dll)"
+        fi
     elif [ "$1" = hl2 ]; then
         [ -n "$FOUND_GAME" ] || die "Half-Life 2 data not found. Install it with Steam (the current version, with hl2_complete/),
   pass the game folder (the one with hl2/, hl2_complete/ and platform/), or fetch it:
@@ -425,7 +440,7 @@ check_game() {  # game id -> dies unless FOUND_GAME and FOUND_LINUX are that gam
 # Which games: --game, else every game whose data and Linux binaries are found.
 # A game installed in Steam without its Linux binaries is skipped with a
 # warning, unless it is the only one found (then the error says what to fetch).
-SELECTED=(); GAME_DIRS=(); LINUX_DIRS=(); SKIPPED=()
+SELECTED=(); GAME_DIRS=(); LINUX_DIRS=(); WINDOW_DIRS=(); SKIPPED=()
 case "$GAME_OPT" in
     portal2|hl2|portal1|mel) WANTED=("$GAME_OPT") ;;
     all) WANTED=(portal2 hl2 portal1 mel) ;;
@@ -435,15 +450,17 @@ if [ ${#WANTED[@]} -gt 0 ]; then
     for id in "${WANTED[@]}"; do
         locate "$id" "$GIVEN_GAME" "$GIVEN_LINUX"
         check_game "$id"
-        SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX")
+        SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX"); WINDOW_DIRS+=("$FOUND_WINDOWS")
     done
 else
     for id in portal2 hl2 portal1 mel; do
         locate "$id"
-        if [ -n "$FOUND_GAME" ] && [ -n "$FOUND_LINUX" ] && { [ "$id" != portal2 ] || portal2_data_ready "$FOUND_GAME"; } \
+        if [ -n "$FOUND_GAME" ] && [ -n "$FOUND_LINUX" ] \
+            && { [ "$id" != portal2 ] || portal2_data_ready "$FOUND_GAME"; } \
+            && { [ "$id" != portal2 ] || [ -n "$FOUND_WINDOWS" ] || [ -s "$FOUND_GAME/portal2/bin/client.dll" ]; } \
             && { [ "$id" != mel ] || mel_shared_ready "$FOUND_GAME"; }; then
             check_game "$id"
-            SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX")
+            SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX"); WINDOW_DIRS+=("$FOUND_WINDOWS")
         elif [ -n "$FOUND_GAME" ]; then
             SKIPPED+=("$id")
         fi
@@ -461,6 +478,9 @@ for i in "${!SELECTED[@]}"; do
     echo "$TITLE:"
     echo "  game data:      ${GAME_DIRS[$i]}"
     echo "  Linux binaries: ${LINUX_DIRS[$i]}"
+    if [ "${SELECTED[$i]}" = portal2 ] && [ -n "${WINDOW_DIRS[$i]:-}" ]; then
+        echo "  Windows client.dll: ${WINDOW_DIRS[$i]}"
+    fi
 done
 SKIPPED_NOTE=""
 for id in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
@@ -469,6 +489,9 @@ for id in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
     if [ "$id" = portal2 ] && ! portal2_data_ready "$FOUND_GAME"; then
         SKIPPED_NOTE="Portal 2 skipped: incomplete game data in $FOUND_GAME (check portal2_dlc2/scripts/editoritems.txt).
   Restore the Steam game data or download_depot 620 621, then re-run."
+    elif [ "$id" = portal2 ] && [ -n "$FOUND_LINUX" ] && [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ] && [ -z "$FOUND_WINDOWS" ]; then
+        SKIPPED_NOTE="Portal 2 skipped: its Windows client.dll was not found (needed for LAN co-op and Steam servers).
+  open steam://open/console, type: download_depot 620 624, wait for 'Depot download complete', then re-run."
     elif [ "$id" = mel ] && ! mel_shared_ready "$FOUND_GAME"; then
         SKIPPED_NOTE="Portal Stories: Mel skipped: $FOUND_GAME has no $(mel_missing_dirs "$FOUND_GAME" | tr '\n' ' ')folder and Portal 2's
   game data was not found. Install Portal 2 with Steam (or download_depot 620 621), then re-run."
@@ -799,7 +822,7 @@ fi
 step "Writing config/local.json"
 mkdir -p "$REPO/config"
 GAME_ARGS=()
-for i in "${!SELECTED[@]}"; do GAME_ARGS+=("${SELECTED[$i]}" "${GAME_DIRS[$i]}" "${LINUX_DIRS[$i]}" "${DYLIBS[$i]}"); done
+for i in "${!SELECTED[@]}"; do GAME_ARGS+=("${SELECTED[$i]}" "${GAME_DIRS[$i]}" "${LINUX_DIRS[$i]}" "${DYLIBS[$i]}" "${WINDOW_DIRS[$i]:-}"); done
 export P2_SETUP_SYSTEM_LIB_DIR="$SYSTEM_LIB_DIR" P2_SETUP_MEL_LINKS="$MEL_LINKS_USED"
 python3 - "$REPO/tools" "$CONFIG" "$TEAM" "$D3D9METAL" "$D3D9METAL_IOS" "$METAL_OFF" "$HOST_PREFIX" "${GAME_ARGS[@]}" <<'EOF'
 import json, os, sys
@@ -831,8 +854,8 @@ else:
     if ios: config['d3d9metal_ios'] = ios
     else: config.pop('d3d9metal_ios', None)
 # Each game: its folders, Valve library and Steam ids (tools/games.py).
-for i in range(0, len(game_args), 4):
-    name, game, linux, dylib = game_args[i:i + 4]
+for i in range(0, len(game_args), 5):
+    name, game, linux, dylib, windows = game_args[i:i + 5]
     known = bool(localconfig.game_config(config, name).get('game_root'))
     sections = config.setdefault('games', {})
     if name == games.DEFAULT and name not in sections:
@@ -841,6 +864,12 @@ for i in range(0, len(game_args), 4):
         target = sections.setdefault(name, {})
     target.update(game_root=os.path.normpath(game), linux_root=os.path.normpath(linux),
                   steam_api_dylib=os.path.normpath(dylib))
+    # Windows binaries depot (depot 624): its portal2/bin/client.dll is copied
+    # into the game copy at build time (tools/client_dll.py).
+    if windows:
+        target['windows_root'] = os.path.normpath(windows)
+    else:
+        target.pop('windows_root', None)
     sys_lib_dir = os.environ.get('P2_SETUP_SYSTEM_LIB_DIR')
     if sys_lib_dir and games.GAMES[name].get('system_libs'):
         target['system_lib_dir'] = os.path.normpath(sys_lib_dir)

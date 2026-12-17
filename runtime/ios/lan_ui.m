@@ -917,7 +917,6 @@ static NSString *size_text(uint64_t bytes) {
     char codebuf[16] = "";
     rt_lan_generate_pairing_code(codebuf, sizeof(codebuf));
     self.pairingCode = [NSString stringWithUTF8String:codebuf];
-    rt_paths_install_client_dll_stub(rt_ios_current_game()->profile->mod);
     rt_lan_server *server = NULL;
     if (rc == 0) {
         if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, RT_LAN_HTTP_PORT_DEFAULT, modRoot.UTF8String,
@@ -1587,7 +1586,6 @@ static int host_udp_ready(const char *host, int port) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2LanOverlayView *strong = weakSelf;
         if (!strong) return;
-        rt_paths_install_client_dll_stub(expectMod.UTF8String);
         rt_lan_limits limits;
         rt_lan_default_limits(&limits);
         rt_lan_client_options opt;

@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+import client_dll
 import gameprep
 import games
 import lift
@@ -325,6 +326,11 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     started = time.time()
     layout = lift.load_layout(args.layout)
+    if layout.get('program') != 'vbsp_linux':
+        try:
+            client_dll.install(config)
+        except client_dll.MissingClientDll as exc:
+            parser.exit(1, str(exc))
     try:
         manifest, generation_time = generate(args.layout, layout, roots(layout, game['roots']), build_dir / 'gen',
                                              whole_game=args.all, jobs=args.jobs, objdump=args.objdump)

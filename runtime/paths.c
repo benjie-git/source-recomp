@@ -93,11 +93,42 @@ int rt_paths_case_insensitive(void) { return insensitive[0] && insensitive[1] &&
 const char *rt_user_root(void) { return user_root; }
 const char *rt_game_root(void) { return game_root; }
 const char *rt_linux_root(void) { return linux_root; }
+// Anciennes versions : un fichier factice bin/client.dll dans la copie
+// utilisateur masquerait le vrai client.dll copié dans la copie du jeu (la
+// surcouche utilisateur est consultée en premier). Le contenu exact est connu :
+// on le retire au démarrage. Le vrai fichier vient du dépôt Steam 624 et est
+// copié dans la copie du jeu à la compilation (tools/client_dll.py).
+static void remove_client_dll_stub(void) {
+    static const char stub[] = "source-recomp client.dll crc placeholder\n";
+    static const char *const relatives[] = {"portal2/bin/client.dll", "bin/client.dll"};
+    for (size_t i = 0; i < sizeof(relatives) / sizeof(*relatives); ++i) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/%s", user_root, relatives[i]);
+        if (n <= 0 || n >= (int)sizeof(path)) continue;
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) continue;
+        struct stat info;
+        int match = !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size == (off_t)(sizeof(stub) - 1);
+        if (match) {
+            char buf[sizeof(stub)];
+            size_t got = 0;
+            while (got < sizeof(stub) - 1) {
+                ssize_t r = read(fd, buf + got, sizeof(stub) - 1 - got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            match = got == sizeof(stub) - 1 && !memcmp(buf, stub, sizeof(stub) - 1);
+        }
+        close(fd);
+        if (match) unlink(path);
+    }
+}
 int rt_paths_init(const char *game,const char *linux,const char *user) {
     ++generation;   // nouvelles racines : caches invalides
     if(!realpath(game,game_root) || !realpath(linux,linux_root))return -1;
     if(absolute_path(user,user_root))return -1;
     if(mkdir(user_root,0755) && errno!=EEXIST)return -1;
+    remove_client_dll_stub();
     const char *roots[3]={game_root,linux_root,user_root};
     for(int i=0;i<3;++i)insensitive[i]=pathconf(roots[i],_PC_CASE_SENSITIVE)==0;
 #if TARGET_OS_IPHONE
@@ -106,52 +137,6 @@ int rt_paths_init(const char *game,const char *linux,const char *user) {
     // rt_ios_case_path (runtime/ios/case_path.c).
     for(int i=0;i<3;++i)insensitive[i]=1;
 #endif
-    return 0;
-}
-// Fichier factice bin/client.dll : le moteur Linux vérifie son CRC avant de
-// rejoindre un serveur distant, sans jamais le charger (il charge client.so).
-// Les copies Windows du jeu ne sont pas garanties sur iOS ni dans le dépôt
-// extrait ; un même contenu dans la copie utilisateur donne le même CRC des
-// deux côtés et ce contrôle ne bloque plus la coop LAN.
-int rt_paths_install_client_dll_stub(const char *mod) {
-    static const char stub[] = "source-recomp client.dll crc placeholder\n";
-    char paths[2][PATH_MAX]; int count = 0;
-    if (mod && *mod) {
-        int n = snprintf(paths[count], sizeof(paths[count]), "%s/%s/bin/client.dll", user_root, mod);
-        if (n > 0 && n < (int)sizeof(paths[count])) ++count;
-    }
-    { int n = snprintf(paths[count], sizeof(paths[count]), "%s/bin/client.dll", user_root);
-      if (n > 0 && n < (int)sizeof(paths[count])) ++count; }
-    // Only the LAN path calls this, for Portal 2. The Linux engine checks the
-    // Windows client.dll CRC against the server during signon (the file is
-    // never loaded). Create a deterministic placeholder only when missing;
-    // leave any real copy in the user overlay untouched.
-    const rt_game_profile *profile = rt_game_profile_current();
-    if (!profile || !profile->name || strcmp(profile->name, "portal2")) return 0;
-    int changed = 0;
-    for (int i = 0; i < count; ++i) {
-        char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", paths[i]);
-        for (char *p = dir + strlen(user_root) + 1; *p; ++p) if (*p == '/') {
-            *p = 0; if (mkdir(dir, 0755) && errno != EEXIST) return -1; *p = '/';
-        }
-        int fd = open(paths[i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fd < 0) {
-            if (errno == EEXIST || errno == ELOOP) continue;
-            return -1;
-        }
-        const char *p = stub;
-        size_t left = sizeof(stub) - 1;
-        int ok = 1;
-        while (left) {
-            ssize_t n = write(fd, p, left);
-            if (n < 0) { if (errno == EINTR) continue; ok = 0; break; }
-            p += n; left -= (size_t)n;
-        }
-        if (close(fd) != 0) ok = 0;
-        if (!ok) { unlink(paths[i]); return -1; }
-        changed = 1;
-    }
-    if (changed) rt_paths_invalidate();
     return 0;
 }
 // Le répertoire des marques de suppression n'existe pas dans la vue invitée.
@@ -352,10 +337,11 @@ static int translated_plugin(const char *relative) {
 // traduits d'avance, que Miles charge comme sous Linux. `relative` est relatif
 // à la racine du jeu.
 //
-// Exception : bin/client.dll. Avant d'accepter un serveur distant, le moteur
-// Linux calcule la somme de contrôle de « bin\client.dll » (CL_CheckCRCs) et se
-// déconnecte s'il ne peut pas la lire (« Couldn't CRC client side dll ») ; il
-// ne le charge jamais. Sans lui, la coop en réseau échouait.
+// Exception : bin/client.dll, fourni par le dépôt Steam 624 (binaires Windows)
+// et copié dans la copie du jeu à la compilation (tools/client_dll.py). Avant
+// d'accepter un serveur distant, le moteur Linux calcule sa somme de contrôle
+// (CL_CheckCRCs) et se déconnecte s'il ne peut pas la lire ; il ne le charge
+// jamais.
 int rt_path_windows_binary(const char *relative) {
     const char *base=strrchr(relative,'/'); base=base?base+1:relative;
     if(!strcasecmp(base,"client.dll") && base-relative>=4 && !strncasecmp(base-4,"bin/",4))return 0;

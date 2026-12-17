@@ -175,6 +175,7 @@ free Apple developer accounts cannot sign: it would need a paid account.
 {
   "game_root": "/path/to/Portal 2",
   "linux_root": "/path/to/depot_661",
+  "windows_root": "/path/to/depot_624",
   "steam_appid": 620,
   "steam_api_dylib": "/path/to/steam_api.bundle/Contents/MacOS/libsteam_api.dylib",
   "user_dir": "/path/to/saves",
@@ -203,7 +204,7 @@ free Apple developer accounts cannot sign: it would need a paid account.
 
 - One file for all games. The top-level keys are shared (`language`,
   `d3d9metal_dylib`, `d3d9metal_ios`, `host_prefix`) or Portal 2's own
-  (`game_root`, `linux_root`, `steam_appid`, `depot_id`,
+  (`game_root`, `linux_root`, `windows_root`, `steam_appid`, `depot_id`,
   `steam_api_dylib`, `user_dir`, `ios_bundle_id`), as in older single-game
   configs; each other game's own keys go in `games.hl2` or
   `games.portal1` (`localconfig.game_config` merges them). An older Half-Life 2 checkout's
@@ -232,6 +233,12 @@ free Apple developer accounts cannot sign: it would need a paid account.
   (`tools/localconfig.py`; `P2_HOST_PREFIX` overrides it, the Makefile reads
   it too): `setup.sh` sets it to the prebuilt bundle when Homebrew lacks
   them, and removes it to build against `/opt/homebrew`.
+- `windows_root` is Portal 2's Windows-binaries depot (Steam depot 624,
+  `download_depot 620 624`). The build tools copy its `portal2/bin/client.dll`
+  into the game copy (and delete the placeholder earlier versions left in the
+  user data): the Linux engine checks that file's CRC at signon for LAN co-op
+  and Steam servers. A Windows Steam install already has it in `game_root`;
+  without it `setup.sh` asks for depot 624.
 - `depot_id` is written by `setup.sh` for information only: nothing in the
   repository reads it.
 
