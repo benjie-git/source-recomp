@@ -274,6 +274,7 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
     FpsKey fpsKey;            // ce qu'il montre : redessiné seulement quand cela change
     CFTimeInterval deviceCheckAt; // last periodic device check
     BOOL touchModeOverride;       // touch screen used since last hardware input
+    BOOL gamepadWasConnected;     // previous devicesChanged saw an extended gamepad
 }
 
 - (instancetype)initWithWindow:(SDL_Window *)sdlWindow host:(UIView *)hostView {
@@ -318,6 +319,11 @@ typedef struct { long taps, fixes, reported; CGRect area; int fps, metal, lit; }
     }
     BOOL gamepad = NO;
     for (GCController *c in GCController.controllers) gamepad |= c.extendedGamepad != nil;
+    // A newly connected controller takes over from touch mode, even if no
+    // button has been pressed yet; a controller already present does not
+    // prevent a later touch from bringing the controls back.
+    if (gamepad && !gamepadWasConnected) touchModeOverride = NO;
+    gamepadWasConnected = gamepad;
     // Manette que le jeu verra (sauf pilote MFi de SDL coupé, SDL_JOYSTICK_MFI=0).
     physicalPad = gamepad && SDL_GetHintBoolean(SDL_HINT_JOYSTICK_MFI, SDL_TRUE);
     BOOL pointer = rt_ios_mouse_attached() != 0;
