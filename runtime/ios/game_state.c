@@ -19,6 +19,7 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #include <SDL.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,30 @@ static uint64_t next_query, next_lookup;
 
 void rt_input_nudge_mouse(void);   // runtime/sdl_input.c
 int rt_ios_game_ui_visible(void) { return ui_visible; }
+static uint32_t guest_text(const char *text);
+
+// Diagnostics visibles dans la console de développement du jeu (ConMsg, dans
+// libtier0.so) et toujours dans stderr. ConMsg est une fonction variadique
+// invitée : on l'appelle avec "%s" pour qu'aucun % du message ne soit interprété.
+void rt_ios_log(const char *fmt, ...) {
+    char text[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    fputs(text, stderr);
+    CPU *c = rt_foreign_thread_attach();
+    const GuestModule *tier0 = c ? rt_find_module("libtier0.so") : NULL;
+    uint32_t conmsg = tier0 ? rt_module_symbol(tier0, "_Z6ConMsgPKcz") : 0;
+    if (!conmsg) return;
+    uint32_t line = guest_text(text), spec = guest_text("%s");
+    if (line && spec) {
+        uint32_t args[2] = {spec, line};
+        rt_invoke(c, conmsg, args, 2);
+    }
+    rt_free(line);
+    rt_free(spec);
+}
 
 // ---- Courbe de réponse du déplacement au joystick ------------------------
 // La configuration Xbox du jeu (cfg/joy_configuration.cfg, config.cfg) règle
@@ -125,12 +150,12 @@ void rt_ios_game_state_poll(void) {
         if (!create || !name) return;
         uint32_t args[2] = {name, 0};
         engine_vgui = rt_invoke(c, create, args, 2);
-        if (engine_vgui) fprintf(stderr, "[ios] état du jeu : IEngineVGui à %#x\n", engine_vgui);
+        if (engine_vgui) rt_ios_log("[ios] état du jeu : IEngineVGui à %#x\n", engine_vgui);
         if (!engine_vgui) return;
     }
     uint32_t method = R32(R32(engine_vgui) + 3 * 4);
     int visible = (rt_invoke(c, method, &engine_vgui, 1) & 0xff) != 0;
-    if (visible != ui_visible) fprintf(stderr, "[ios] interface du jeu %s\n", visible ? "affichée" : "masquée");
+    if (visible != ui_visible) rt_ios_log("[ios] interface du jeu %s\n", visible ? "affichée" : "masquée");
     // En jeu, les commandes tactiles sont une manette : Source ouvre alors ses
     // menus en mode manette, curseur caché et souris ignorée. Un vrai
     // déplacement de souris le ramène en mode souris (runtime/sdl_input.c).
