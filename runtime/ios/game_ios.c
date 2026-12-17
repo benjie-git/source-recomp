@@ -38,6 +38,9 @@ static const rt_ios_game *ios_named(const rt_game_profile *profile) {
 }
 
 const rt_ios_game *rt_ios_game_named(const char *name) {
+    // Legacy builds without a P2Game key (or with an empty value) are Portal 2;
+    // an unknown non-empty name has no profile (e.g. Portal Stories: Mel).
+    if (!name || !name[0]) name = "portal2";
     return ios_named(rt_game_profile_named(name));
 }
 
@@ -50,7 +53,7 @@ const rt_ios_game *rt_ios_current_game(void) {
     CFTypeRef value = bundle ? CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("P2Game")) : NULL;
     if (value && CFGetTypeID(value) == CFStringGetTypeID())
         CFStringGetCString((CFStringRef)value, name, sizeof(name), kCFStringEncodingUTF8);
-    rt_game_profile_set_current(name);
+    rt_game_profile_set_current(name[0] ? name : "portal2");
 #endif
     current = ios_named(rt_game_profile_current());
     return current;
