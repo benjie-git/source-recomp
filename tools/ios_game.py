@@ -5,7 +5,8 @@ tools/ios_device.sh and setup.sh: prints KEY='value' lines to eval.
     eval "$(python3 tools/ios_game.py [--game portal2|hl2] --target sim|device)"
 
 GAME, TITLE, MOD, GAME_ROOT, LINUX_ROOT (localconfig.game_config: never
-another game's keys), PREP (the prep folder the app was built with), IOS_DIR
+another game's keys), USER_DIR (the Mac user data folder, holding the build-time
+client.dll overlay), PREP (the prep folder the app was built with), IOS_DIR
 (<ios_dir>/<target>), IOS_APP, APP_ID, PROBE_ID, IOS_DATA (space-separated
 folders copied to the device).
 """
@@ -25,6 +26,7 @@ def values(name, target, config):
     game = games.profile(merged)
     return dict(GAME=game['name'], TITLE=game['ios_name'], MOD=game['mod'],
                 GAME_ROOT=merged.get('game_root', ''), LINUX_ROOT=merged.get('linux_root', ''),
+                USER_DIR=str(localconfig.user_dir(merged)),
                 PREP=str(Path(game['build_dir']) / 'prep'),
                 IOS_DIR=str(Path(game['ios_dir']) / target), IOS_APP=str(games.ios_app(game, target)),
                 APP_ID=bundle_id(game=game['name'], config=config),

@@ -36,8 +36,8 @@ struct Game: Identifiable, Equatable {
     let minutes: Int
     var mapCompiler: String? = nil   // Linux depot file of the Puzzle Maker's map compilers (setup.sh --puzzle-maker)
     var linuxManifest: String? = nil // supported release of the Linux depot (config/game-depot.json), nil: the current one
-    var windowsDepot: Int? = nil    // depot of the Windows client.dll (Portal 2: 624, setup.sh)
-    var windowsFile: String? = nil  // client.dll in that depot and in the game folder
+    var windowsDepot: Int? = nil    // optional depot of the Windows client.dll (Portal 2: 624, setup.sh)
+    var windowsFile: String? = nil  // client.dll in that depot, the game folder, or the user data folder
 
     var appName: String { "\(title) Natif" }
     var installedApp: URL { home.appendingPathComponent("Applications/\(appName).app") }
@@ -73,11 +73,20 @@ struct Game: Identifiable, Equatable {
         if let depot = findDepot(appID, linuxDepot), isLinuxDepot(depot) { return depot }
         return nil
     }
-    func hasWindowsClient(in gameDir: URL?) -> Bool {
-        guard let windowsFile, let gameDir else { return false }
+    private func isRealClientFile(_ url: URL) -> Bool {
         var dir: ObjCBool = false
-        let path = gameDir.appendingPathComponent(windowsFile).path
-        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && !dir.boolValue
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &dir), !dir.boolValue,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue, size > 0 else { return false }
+        // Earlier builds wrote a 43-byte placeholder; it does not count.
+        if size < 1024, let data = FileManager.default.contents(atPath: url.path),
+           String(decoding: data, as: UTF8.self) == "source-recomp client.dll crc placeholder\n" { return false }
+        return true
+    }
+    func hasWindowsClient(in gameDir: URL?) -> Bool {
+        guard let windowsFile else { return false }
+        let overlay = home.appendingPathComponent("Library/Application Support/\(appName)/userdata/\(windowsFile)")
+        return [gameDir?.appendingPathComponent(windowsFile), overlay].compactMap { $0 }.contains(where: isRealClientFile)
     }
     func isWindowsDepot(_ url: URL) -> Bool {
         guard let windowsFile else { return false }
@@ -159,12 +168,12 @@ struct GameState: Equatable {
     var game: URL?
     var linux: URL?
     var windows: URL?
-    var needsWindows = false   // Portal 2 without portal2/bin/client.dll in its game folder
+    var needsWindows = false   // Portal 2 without portal2/bin/client.dll in its game/user folders (optional)
     var selected = false
     var userChose = false      // the user ticked or unticked it: detection no longer changes it
     var built = false
     var dataIssue: String?
-    var ready: Bool { game != nil && linux != nil && dataIssue == nil && (!needsWindows || windows != nil) }
+    var ready: Bool { game != nil && linux != nil && dataIssue == nil }
 }
 
 @MainActor
@@ -237,7 +246,10 @@ final class Installer: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.phase != .installing else { return }
-                if !self.tools || allGames.contains(where: { !self.state($0).ready }) { self.refresh() }
+                if !self.tools || allGames.contains(where: { !self.state($0).ready })
+                    || allGames.contains(where: { $0.windowsFile != nil && self.state($0).selected && self.state($0).needsWindows }) {
+                    self.refresh()
+                }
             }
         }
     }
@@ -566,8 +578,8 @@ struct GameRow: View {
                     if let url = s.windows {
                         PathLine(url: url, missing: "")
                     } else {
-                        Text("Windows client.dll (\(file), needed for LAN co-op and Steam servers): paste this in the Steam console, then wait for “Depot download complete”:")
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Windows client.dll (\(file)) is optional: single-player works without it, but LAN co-op and joining Steam-hosted servers need it. To add it later, paste this in the Steam console and wait for “Depot download complete”:")
+                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                         Command(text: "download_depot \(game.appID) \(game.windowsDepot ?? 0)", copy: model.copy)
                     }
                 }
@@ -800,8 +812,8 @@ enum Main {
             for game in allGames {
                 let g = game.findGame(), l = game.findLinux(), w = game.findWindows()
                 let issue = g.flatMap { game.dataIssue($0) }
-                let windows = game.windowsFile.map { _ in game.hasWindowsClient(in: g) ? "in-game" : (w?.path ?? "-") } ?? "-"
-                let ready = g != nil && l != nil && issue == nil && (game.windowsFile == nil || game.hasWindowsClient(in: g) || w != nil)
+                let windows = game.windowsFile.map { _ in game.hasWindowsClient(in: g) ? "in-game" : (w?.path ?? "missing (optional)") } ?? "-"
+                let ready = g != nil && l != nil && issue == nil
                 print("\(game.id): game \(g?.path ?? "-"), linux \(l?.path ?? "-"), windows \(windows)\(ready ? " (ticked)" : "")")
                 if let issue { print(issue) }
             }

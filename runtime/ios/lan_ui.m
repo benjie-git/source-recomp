@@ -23,8 +23,11 @@
 #include "lan_ui.h"
 
 extern const char *rt_user_root(void);
+extern int rt_client_dll_present(void);
 extern unsigned rt_guest_suspend(void);
 extern void rt_guest_resume(unsigned saved);
+extern int rt_paths_lan_overlay_activate(const char *root);
+extern int rt_paths_lan_overlay_deactivate(void);
 int rt_ios_game_ui_visible(void);
 int rt_ios_app_state(void);
 
@@ -33,6 +36,20 @@ int rt_ios_app_state(void);
 
 static _Atomic int lan_panel_open;
 int rt_ios_lan_panel_open(void) { return atomic_load(&lan_panel_open); }
+
+static NSString *client_dll_missing_message(void) {
+    if (rt_client_dll_present()) return nil;
+    const char *user = rt_user_root();
+    NSString *target = (user && *user)
+        ? [NSString stringWithFormat:@"%s/portal2/bin/client.dll", user]
+        : @"Documents/portal2-userdata/portal2/bin/client.dll";
+    return [NSString stringWithFormat:
+        @"LAN co-op needs Portal 2's Windows client.dll (portal2/bin/client.dll) for the signon CRC check. "
+        @"Single-player still works without it.\n"
+        @"On the Mac, type download_depot 620 624 in the Steam console (steam://open/console), "
+        @"rebuild the app, then rerun tools/ios_device.sh data.\n"
+        @"Target file: %@", target];
+}
 
 // Settings toggle read live so switching it in the Settings app takes effect
 // when returning to the game, without relaunching. P2_LAN_UI remains the
@@ -133,10 +150,12 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic) BOOL waitingForClient;
 @property (nonatomic, copy) NSString *pendingMapName;
 @property (nonatomic, copy) NSString *pendingMapDisplay;
+@property (nonatomic) BOOL pendingMapIsBuiltin;
 @property (nonatomic) int httpPort;
 @property (nonatomic) BOOL hosting;
 @property (nonatomic) BOOL panelShowsHost;
 @property (nonatomic, strong) UIStackView *entriesStack;
+@property (nonatomic, strong) UILabel *clientDllWarning;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UITextField *pairingField;
@@ -314,6 +333,12 @@ static NSString *size_text(uint64_t bytes) {
     [self.modeControl addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:self.modeControl];
     [self.modeControl.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    self.clientDllWarning = [self label:@"" size:12 bold:NO color:[UIColor systemOrangeColor]];
+    self.clientDllWarning.numberOfLines = 0;
+    self.clientDllWarning.hidden = YES;
+    [stack addArrangedSubview:self.clientDllWarning];
+    [self.clientDllWarning.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
 
     [self buildHostViewsInStack:stack];
 
@@ -603,6 +628,9 @@ static NSString *size_text(uint64_t bytes) {
     self.closeButton.enabled = YES;
     self.statusLabel.text = @"Looking for nearby hosts…";
     [self.modeControl setSelectedSegmentIndex:0];
+    NSString *missingClient = client_dll_missing_message();
+    self.clientDllWarning.text = missingClient ?: @"";
+    self.clientDllWarning.hidden = missingClient == nil;
     [self showHostPanel:YES];
     [self updateJoinAvailability];
     [self hostRefreshTapped:nil];
@@ -692,6 +720,14 @@ static NSString *size_text(uint64_t bytes) {
     return [NSString stringWithFormat:@"%s/%s", user, game->profile->mod];
 }
 
+- (NSString *)hostReceivedRoot {
+    NSString *modRoot = [self hostModRoot];
+    if (!modRoot.length) return @"";
+    char received[PATH_MAX];
+    if (rt_lan_overlay_root(modRoot.UTF8String, received, sizeof(received)) < 0) return @"";
+    return [NSString stringWithUTF8String:received];
+}
+
 - (BOOL)hostBuiltinTab {
     return self.hostMapTabs.selectedSegmentIndex == 0;
 }
@@ -757,9 +793,10 @@ static NSString *size_text(uint64_t bytes) {
         BOOL on = i < self.hostChecked.count && self.hostChecked[i].boolValue;
         NSString *display = m->title[0] ? [NSString stringWithUTF8String:m->title] : [NSString stringWithUTF8String:m->name];
         const char *src = m->source == RT_LAN_MAP_BUILTIN ? "built-in" :
+                          m->source == RT_LAN_MAP_RECEIVED ? "LAN received" :
                           m->source == RT_LAN_MAP_WORKSHOP_CACHE ? "Workshop cache" :
                           m->source == RT_LAN_MAP_STEAM_WORKSHOP ? "Workshop" : "local";
-        if (m->source == RT_LAN_MAP_LOCAL &&
+        if ((m->source == RT_LAN_MAP_LOCAL || m->source == RT_LAN_MAP_RECEIVED) &&
             ((m->pack[0] && strcmp(m->pack, "local")) || m->workshop_id[0]))
             src = "Workshop";
         NSString *detail = m->source == RT_LAN_MAP_BUILTIN
@@ -817,6 +854,17 @@ static NSString *size_text(uint64_t bytes) {
     self.hostMapTabs.enabled = !hosting;
 }
 
+- (void)showMissingClientDllAlert {
+    NSString *message = client_dll_missing_message();
+    if (!message) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Windows client.dll missing"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    UIViewController *vc = self.window.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if (vc) [vc presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)hostTapped:(id)sender {
     (void)sender;
     if (self.hosting) return;
@@ -828,6 +876,10 @@ static NSString *size_text(uint64_t bytes) {
         self.hostStatusLabel.text = [self hostBuiltinTab]
             ? @"Tick at least one built-in co-op level first."
             : @"Tick at least one Workshop map first.";
+        return;
+    }
+    if (!rt_client_dll_present()) {
+        [self showMissingClientDllAlert];
         return;
     }
     if (!rt_ios_game_ui_visible()) {
@@ -911,6 +963,13 @@ static NSString *size_text(uint64_t bytes) {
     NSString *mapDisplay = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
     BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
     NSString *modRoot = [self hostModRoot];
+    NSString *receivedRoot = [self hostReceivedRoot];
+    if (!modRoot.length || !receivedRoot.length) {
+        free(selected);
+        self.hostStatusLabel.text = @"Cannot host: user data folder unavailable.";
+        [self updateHostSummary];
+        return;
+    }
     NSString *hostName = UIDevice.currentDevice.name.length ? UIDevice.currentDevice.name : @"iPad";
     rt_lan_limits limits;
     rt_lan_default_limits(&limits);
@@ -927,7 +986,7 @@ static NSString *size_text(uint64_t bytes) {
                                            "hosting", mapArg, RT_LAN_UDP_PORT_DEFAULT,
                                            &limits, &manifest, err, sizeof(err));
     if (rc == 0)
-        rc = rt_lan_library_stage_manifest(modRoot.UTF8String, &manifest, err, sizeof(err));
+        rc = rt_lan_library_stage_manifest(receivedRoot.UTF8String, &manifest, err, sizeof(err));
     if (rc == 0) {
         for (size_t i = 0; i < count; ++i) {
             if (selected[i].source == RT_LAN_MAP_BUILTIN) continue;
@@ -936,10 +995,10 @@ static NSString *size_text(uint64_t bytes) {
             char sidecar_err[256] = "";
             const char *sidecar_pack = selected[i].workshop_id[0] ? selected[i].workshop_id : selected[i].pack;
             if (selected[i].pack[0] && strcmp(selected[i].pack, "local") != 0)
-                rt_lan_library_set_map_pack(modRoot.UTF8String, host_map, sidecar_pack,
+                rt_lan_library_set_map_pack(receivedRoot.UTF8String, host_map, sidecar_pack,
                                             sidecar_err, sizeof(sidecar_err));
             if (selected[i].title[0])
-                rt_lan_library_set_map_title(modRoot.UTF8String, host_map, selected[i].title,
+                rt_lan_library_set_map_title(receivedRoot.UTF8String, host_map, selected[i].title,
                                              sidecar_err, sizeof(sidecar_err));
         }
     }
@@ -1013,6 +1072,7 @@ static NSString *size_text(uint64_t bytes) {
     self.waitingForClient = YES;
     self.pendingMapName = hostMapName;
     self.pendingMapDisplay = mapDisplay;
+    self.pendingMapIsBuiltin = builtin;
     fprintf(stderr, "[lan] hosting %s map %s as %s (%s:%d, HTTP %d)\n",
             builtin ? "built-in" : "Workshop",
             hostMapName.UTF8String, mapDisplay.UTF8String, self.hostLocalIP.UTF8String,
@@ -1034,7 +1094,18 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)startHostedMap {
     if (!self.hosting || !self.pendingMapName.length) return;
+    BOOL needsOverlay = !self.pendingMapIsBuiltin;
+    if (needsOverlay) {
+        NSString *receivedRoot = [self hostReceivedRoot];
+        if (!receivedRoot.length || rt_paths_lan_overlay_activate(receivedRoot.UTF8String) < 0) {
+            self.hostStatusLabel.text = @"Cannot activate the LAN map folder.";
+            return;
+        }
+    } else {
+        rt_paths_lan_overlay_deactivate();
+    }
     if (![self queueHostMapCommands:self.pendingMapName]) {
+        if (needsOverlay) rt_paths_lan_overlay_deactivate();
         self.hostStatusLabel.text = @"Could not queue host console commands (queue full).";
         return;
     }
@@ -1068,6 +1139,7 @@ static NSString *size_text(uint64_t bytes) {
     self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
+    self.pendingMapIsBuiltin = NO;
     self.publishedHostName = nil;
     self.pairingCode = nil;
     self.httpPort = 0;
@@ -1134,9 +1206,11 @@ static NSString *size_text(uint64_t bytes) {
     self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
+    self.pendingMapIsBuiltin = NO;
     self.publishedHostName = nil;
     self.pairingCode = nil;
     self.httpPort = 0;
+    if (rt_ios_game_ui_visible()) rt_paths_lan_overlay_deactivate();
     self.hostStatusLabel.text = restore_ok ? @"Not hosting." : @"Not hosting. Could not queue console restore (queue full).";
     [self updateHostSummary];
     [self updateJoinAvailability];
@@ -1495,6 +1569,10 @@ static int address_score(uint32_t ip) {
     if (self.hosting) return;
     P2LanEntry *e = self.selectedEntry;
     if (!e || !e.infoValid) return;
+    if (!rt_client_dll_present()) {
+        [self showMissingClientDllAlert];
+        return;
+    }
     if (self.trimmedPairingCode.length != LAN_PAIRING_LENGTH) {
         self.detailLabel.text = @"Enter the 4-digit pairing code shown on the host.";
         self.joinButton.enabled = NO;
@@ -1592,6 +1670,7 @@ static int host_udp_ready(const char *host, int port) {
     if (!entry || !entry.infoValid || atomic_load(&_joining)) return;
     if (self.trimmedPairingCode.length != LAN_PAIRING_LENGTH) return;
     BOOL needDisconnect = !rt_ios_game_ui_visible();
+    rt_paths_lan_overlay_deactivate();
     atomic_store(&_cancelFlag, 0);
     atomic_store(&_joining, 1);
     NSUInteger generation = ++self.joinGeneration;
@@ -1610,8 +1689,10 @@ static int host_udp_ready(const char *host, int port) {
 
     const rt_game_profile *profile = rt_ios_current_game()->profile;
     char modRoot[PATH_MAX] = "";
+    char receivedRoot[PATH_MAX] = "";
     const char *user = rt_user_root();
     if (user && *user) snprintf(modRoot, sizeof(modRoot), "%s/%s", user, profile->mod);
+    if (modRoot[0] && rt_lan_overlay_root(modRoot, receivedRoot, sizeof(receivedRoot)) < 0) receivedRoot[0] = 0;
     NSString *host = [entry.address copy];
     int port = entry.port;
     BOOL builtinHost = entry.builtinHost;
@@ -1620,6 +1701,7 @@ static int host_udp_ready(const char *host, int port) {
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
     NSString *modRootString = [NSString stringWithUTF8String:modRoot];
+    NSString *receivedRootString = receivedRoot[0] ? [NSString stringWithUTF8String:receivedRoot] : @"";
     __weak P2LanOverlayView *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2LanOverlayView *strong = weakSelf;
@@ -1648,12 +1730,21 @@ static int host_udp_ready(const char *host, int port) {
             if (fresh.udp_port > 0) udpPort = fresh.udp_port;
             if (rc == 0) {
                 char reuse_err[256] = "";
-                rt_lan_library_reuse_existing_map(modRootString.UTF8String, &fresh, reuse_err, sizeof(reuse_err));
+                if (receivedRootString.length) {
+                    rt_lan_library_reuse_existing_map_into(modRootString.UTF8String,
+                                                           receivedRootString.UTF8String,
+                                                           &fresh, reuse_err, sizeof(reuse_err));
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (atomic_load(&strong->_joining)) strong.statusLabel.text = @"Comparing files…";
                 });
-                rc = rt_lan_client_sync(host.UTF8String, port, modRootString.UTF8String, &fresh, &limits,
-                                        &opt, err, sizeof(err));
+                if (receivedRootString.length) {
+                    rc = rt_lan_client_sync(host.UTF8String, port, receivedRootString.UTF8String, &fresh, &limits,
+                                            &opt, err, sizeof(err));
+                } else {
+                    snprintf(err, sizeof(err), "user data folder unavailable");
+                    rc = -1;
+                }
             }
             rt_lan_manifest_free(&fresh);
         }
@@ -1695,7 +1786,8 @@ static int host_udp_ready(const char *host, int port) {
             if (rc == 0) {
                 v.progressView.progress = 1;
                 v.statusLabel.text = builtinHost ? @"Joining…" : @"Download complete — joining…";
-                [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation needDisconnect:needDisconnect];
+                [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation
+                      needDisconnect:needDisconnect needsOverlay:!builtinHost];
             } else {
                 v.progressView.hidden = YES;
                 NSString *failedPrefix = builtinHost ? @"Join failed" : @"Download failed";
@@ -1709,7 +1801,16 @@ static int host_udp_ready(const char *host, int port) {
     });
 }
 
-- (void)finishJoinToHost:(NSString *)host port:(int)port pairing:(NSString *)pairing generation:(NSUInteger)generation needDisconnect:(BOOL)needDisconnect {
+- (BOOL)activateJoinOverlay {
+    NSString *receivedRoot = [self hostReceivedRoot];
+    if (!receivedRoot.length || rt_paths_lan_overlay_activate(receivedRoot.UTF8String) < 0) {
+        self.statusLabel.text = @"Could not activate the LAN map folder.";
+        return NO;
+    }
+    return YES;
+}
+
+- (void)finishJoinToHost:(NSString *)host port:(int)port pairing:(NSString *)pairing generation:(NSUInteger)generation needDisconnect:(BOOL)needDisconnect needsOverlay:(BOOL)needsOverlay {
     NSString *connectAddress = port > 0 ? [NSString stringWithFormat:@"%@:%d", host, port] : [host copy];
     // Queue engine commands; game_state.c drains them with the guest lock on
     // the main thread. Only disconnect when actually in a game: running
@@ -1724,13 +1825,18 @@ static int host_udp_ready(const char *host, int port) {
                        dispatch_get_main_queue(), ^{
             P2LanOverlayView *strong = weakSelf;
             if (!strong || strong.joinGeneration != generation) return;
-            if (![strong queueConsoleCommand:"connect" arg:connectAddress.UTF8String])
+            if (needsOverlay && ![strong activateJoinOverlay]) return;
+            if (![strong queueConsoleCommand:"connect" arg:connectAddress.UTF8String]) {
+                if (needsOverlay) rt_paths_lan_overlay_deactivate();
                 strong.statusLabel.text = @"Could not queue connect (console queue full).";
+            }
         });
     } else {
+        if (needsOverlay && ![self activateJoinOverlay]) return;
         BOOL ok = YES;
         ok &= [self queueConsoleCommand:"connect" arg:connectAddress.UTF8String];
         if (!ok) {
+            if (needsOverlay) rt_paths_lan_overlay_deactivate();
             self.statusLabel.text = @"Could not queue join command (console queue full).";
             return;
         }

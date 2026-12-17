@@ -327,10 +327,7 @@ def main():
     started = time.time()
     layout = lift.load_layout(args.layout)
     if layout.get('program') != 'vbsp_linux':
-        try:
-            client_dll.install(config)
-        except client_dll.MissingClientDll as exc:
-            parser.exit(1, str(exc))
+        client_dll.install_or_warn(config)
     try:
         manifest, generation_time = generate(args.layout, layout, roots(layout, game['roots']), build_dir / 'gen',
                                              whole_game=args.all, jobs=args.jobs, objdump=args.objdump)

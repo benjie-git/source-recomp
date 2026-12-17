@@ -26,6 +26,7 @@
 #include "console.h"
 #include "game_ios.h"
 #include "modules.h"
+#include "posix.h"
 #include "rt.h"
 
 static uint32_t engine_vgui;      // objet IEngineVGui invité (0 : pas encore)
@@ -160,6 +161,7 @@ void rt_ios_game_state_poll(void) {
     // déplacement de souris le ramène en mode souris (runtime/sdl_input.c).
     if (visible && !ui_visible) rt_input_nudge_mouse();
     ui_visible = visible;
+    rt_paths_lan_overlay_poll(visible, now);
     if (linear_wanted || saved_response[0]) update_move_response(c);
     autoexec(c);
 }

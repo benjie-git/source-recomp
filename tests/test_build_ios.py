@@ -62,6 +62,7 @@ class IosPaths(unittest.TestCase):
         self.assertEqual((p2['APP_ID'], hl2['APP_ID'], hl2['PROBE_ID']),
                          ('local.portal2recomp.team', 'local.hl2recomp.team', 'local.hl2recomp.team.probe'))
         self.assertEqual(hl2['IOS_DATA'].split(), list(games.GAMES['hl2']['ios_data']))
+        self.assertTrue(p2['USER_DIR'].endswith('Portal 2 Natif/userdata'))
         # HL2 not set up: empty folders, never Portal 2's.
         with no_bundle_env():
             alone = ios_game.values('hl2', 'sim', {'game_root': '/p2', 'linux_root': '/p2-linux'})

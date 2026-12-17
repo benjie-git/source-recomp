@@ -41,6 +41,12 @@ void rt_lan_default_limits(rt_lan_limits *limits) {
     limits->max_files = RT_LAN_MAX_FILES;
 }
 
+int rt_lan_overlay_root(const char *mod_root, char *out, size_t out_size) {
+    if (!mod_root || !out || !out_size) return -1;
+    int n = snprintf(out, out_size, "%s/%s", mod_root, RT_LAN_OVERLAY_DIR);
+    return (n < 0 || n >= (int)out_size) ? -1 : 0;
+}
+
 static rt_lan_limits effective_limits(const rt_lan_limits *limits) {
     rt_lan_limits l;
     if (limits) l = *limits;

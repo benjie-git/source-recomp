@@ -1,5 +1,6 @@
 #include "game_state_mac.h"
 #include "modules.h"
+#include "posix.h"
 #include <TargetConditionals.h>
 #include <stdio.h>
 #if !TARGET_OS_IPHONE
@@ -32,6 +33,7 @@ static void poll_ui(CPU *c, uint64_t now) {
         fprintf(stderr, "[lan] game UI %s\n", visible ? "visible" : "hidden");
         ui_visible = visible;
     }
+    rt_paths_lan_overlay_poll(visible, now);
 }
 
 void rt_mac_game_state_poll(CPU *c, uint64_t now_ms) {

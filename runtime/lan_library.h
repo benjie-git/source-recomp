@@ -9,6 +9,7 @@ typedef enum {
     RT_LAN_MAP_WORKSHOP_CACHE = 1, // <mod_root>/maps/workshop/<id>/<name>.bsp
     RT_LAN_MAP_STEAM_WORKSHOP = 2, // Steam workshop/content/620/<id>/maps/<name>.bsp
     RT_LAN_MAP_BUILTIN = 3,        // portal2/maps/mp_coop_*.bsp inside the game VPKs
+    RT_LAN_MAP_RECEIVED = 4,       // <mod_root>/lan_coop/received/maps/<name>.bsp
 } rt_lan_map_source;
 
 typedef struct {
@@ -81,6 +82,10 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
 // path without downloading it again. Returns 1 if reused, 0 if not found.
 int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifest *manifest,
                                       char *err, size_t errsize);
+// Same, but link/copy the reused map into dest_root (the LAN-only overlay).
+int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *dest_root,
+                                           const rt_lan_manifest *manifest,
+                                           char *err, size_t errsize);
 
 // Standard macOS Workshop path (best effort); returns 1 if it exists.
 int rt_lan_default_workshop_root(char *out, size_t size);
