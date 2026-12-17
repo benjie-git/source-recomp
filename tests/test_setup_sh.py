@@ -167,19 +167,20 @@ class GameDetectionTests(unittest.TestCase):
         self.assert_builds(result, 'hl2')
         self.assertIn('Portal 2 skipped: incomplete game data', result.stderr)
 
-    def test_portal2_needs_the_windows_client_dll(self):
+    def test_portal2_without_client_dll_only_warns(self):
         self.install_portal2(windows=False)
         result = self.detect('--game', 'portal2')
-        self.assertEqual(result.returncode, 1)
+        self.assert_builds(result, 'portal2')
         self.assertIn('portal2/bin/client.dll', result.stderr)
         self.assertIn('download_depot 620 624', result.stderr)
+        self.assertIn('single-player works', result.stderr)
 
-    def test_portal2_without_client_dll_is_skipped_for_other_games(self):
+    def test_portal2_without_client_dll_is_still_built_with_other_games(self):
         self.install_portal2(windows=False)
         self.install_hl2()
         result = self.detect()
-        self.assert_builds(result, 'hl2')
-        self.assertIn('Portal 2 skipped', result.stderr)
+        self.assert_builds(result, 'portal2 hl2')
+        self.assertNotIn('Portal 2 skipped', result.stderr)
         self.assertIn('download_depot 620 624', result.stderr)
 
     def test_portal2_game_folder_with_client_dll_needs_no_windows_depot(self):
@@ -194,7 +195,7 @@ class GameDetectionTests(unittest.TestCase):
         self.install_portal2()
         result = self.detect('--game', 'portal2')
         self.assert_builds(result, 'portal2')
-        self.assertIn(f"Windows client.dll: {self.steam / 'steamapps/content/app_620/depot_624'}", result.stdout)
+        self.assertIn(f"Windows client.dll (optional): {self.steam / 'steamapps/content/app_620/depot_624'}", result.stdout)
 
     def test_every_installed_game_is_built(self):
         self.install_portal2()

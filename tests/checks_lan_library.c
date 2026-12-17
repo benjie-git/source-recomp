@@ -420,6 +420,59 @@ RT_CHECK(lan_library_downloaded_workshop_map) {
     rm_rf(root);
 }
 
+RT_CHECK(lan_library_received_overlay_scan) {
+    char root[1024], mod_root[1200], received[1300], p[1400];
+    tmp_root(root, sizeof(root));
+    snprintf(mod_root, sizeof(mod_root), "%s/userdata/portal2", root);
+    char err[256] = "";
+    assert(rt_lan_overlay_root(mod_root, received, sizeof(received)) == 0);
+    snprintf(p, sizeof(p), "%s/maps/mp_coop_recv.bsp", received);
+    write_bsp(p, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    snprintf(p, sizeof(p), "%s/materials/recv/wall.vmt", received); write_file(p, "recvwall", 8);
+    snprintf(p, sizeof(p), "%s/lan_coop/mp_coop_recv.coop", received); write_file(p, "1\n", 2);
+    snprintf(p, sizeof(p), "%s/lan_packs/mp_coop_recv.pack", received); write_file(p, "292066663\n", 10);
+    snprintf(p, sizeof(p), "%s/lan_titles/mp_coop_recv.title", received); write_file(p, "Received Map\n", 13);
+
+    rt_lan_library lib;
+    rt_lan_scan_options opt = { .mod_root = mod_root, .workshop_root = NULL, .show_all = 0 };
+    assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
+    const rt_lan_map *m = find_map(&lib, "maps/mp_coop_recv.bsp");
+    assert(lib.count == 1 && m && m->source == RT_LAN_MAP_RECEIVED && m->co_op);
+    assert(!strcmp(m->title, "Received Map") && !strcmp(m->pack, "292066663"));
+    assert(!strcmp(m->workshop_id, "292066663"));
+
+    rt_lan_limits limits;
+    rt_lan_default_limits(&limits);
+    rt_lan_manifest manifest;
+    assert(rt_lan_library_build_manifest(&lib, m, 1, "iPad", "hosting", m->title,
+                                         RT_LAN_UDP_PORT_DEFAULT, &limits, &manifest, err, sizeof(err)) == 0);
+    assert(!strcmp(manifest.map_name, "mp_coop_recv") && manifest.file_count == 2);
+    assert(manifest_has(&manifest, "maps/mp_coop_recv.bsp"));
+    assert(manifest_has(&manifest, "materials/recv/wall.vmt"));
+    rt_lan_manifest_free(&manifest);
+    rt_lan_library_free(&lib);
+
+    // Reuse into the LAN overlay: a map already present in the normal user
+    // overlay is linked into the dedicated folder, not downloaded again.
+    char dest[1300], host_bsp[1300];
+    snprintf(p, sizeof(p), "%s/maps/mp_coop_local.bsp", mod_root);
+    write_bsp(p, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    snprintf(host_bsp, sizeof(host_bsp), "%s/host.bsp", root);
+    write_bsp(host_bsp, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    snprintf(dest, sizeof(dest), "%s/dest", root);
+    rt_lan_manifest m2;
+    rt_lan_manifest_init(&m2);
+    m2.v = RT_LAN_VERSION;
+    snprintf(m2.map_name, sizeof(m2.map_name), "mp_coop_local");
+    assert(rt_lan_manifest_add_file(&m2, "maps/mp_coop_local.bsp", host_bsp, &limits, err, sizeof(err)) == 0);
+    assert(rt_lan_library_reuse_existing_map_into(mod_root, dest, &m2, err, sizeof(err)) == 1);
+    snprintf(p, sizeof(p), "%s/maps/mp_coop_local.bsp", dest);
+    struct stat st;
+    assert(stat(p, &st) == 0);
+    rt_lan_manifest_free(&m2);
+    rm_rf(root);
+}
+
 RT_CHECK(lan_library_reuse_existing_map) {
     char base[1024], mod_root[1100], root[1100];
     tmp_root(base, sizeof(base));

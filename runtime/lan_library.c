@@ -230,7 +230,7 @@ static int add_map(rt_lan_library *lib, const rt_lan_map *map, char *err, size_t
             // over when the local copy has none, so the UI can still fetch the
             // Steam Workshop display title.
             rt_lan_map *keep = &lib->maps[i];
-            if (keep->source == RT_LAN_MAP_LOCAL &&
+            if ((keep->source == RT_LAN_MAP_LOCAL || keep->source == RT_LAN_MAP_RECEIVED) &&
                 (map->source == RT_LAN_MAP_WORKSHOP_CACHE || map->source == RT_LAN_MAP_STEAM_WORKSHOP) &&
                 map->pack[0] && strcmp(map->pack, "local") != 0 &&
                 (!keep->pack[0] || !strcmp(keep->pack, "local") || !strcmp(keep->pack, keep->name))) {
@@ -265,15 +265,21 @@ static void scan_flat_maps(rt_lan_library *lib, const char *dir, const char *rel
         if (!realpath(full, real)) continue;
         rt_lan_map tmp;
         memset(&tmp, 0, sizeof(tmp));
+        int metadata_map = source == RT_LAN_MAP_LOCAL || source == RT_LAN_MAP_RECEIVED;
+        char meta_root[PATH_MAX];
+        snprintf(meta_root, sizeof(meta_root), "%s", lib->mod_root);
+        char received_root[PATH_MAX];
+        if (source == RT_LAN_MAP_RECEIVED && rt_lan_overlay_root(lib->mod_root, received_root, sizeof(received_root)) == 0)
+            snprintf(meta_root, sizeof(meta_root), "%s", received_root);
         map_name_from_file(ent->d_name, tmp.name, sizeof(tmp.name));
         tmp.co_op = is_coop_name(tmp.name);
-        if (!tmp.co_op && source == RT_LAN_MAP_LOCAL)
-            tmp.co_op = has_coop_sidecar(lib->mod_root, tmp.name);
+        if (!tmp.co_op && metadata_map)
+            tmp.co_op = has_coop_sidecar(meta_root, tmp.name);
         if (!tmp.co_op) tmp.co_op = bsp_has_class(real, "info_coop_spawn");
         if (!tmp.co_op && !show_all) continue;
         if (name_is_opaque(tmp.name)) bsp_world_title(real, tmp.title, sizeof(tmp.title));
-        if (source == RT_LAN_MAP_LOCAL && tmp.source != RT_LAN_MAP_BUILTIN)
-            read_title_sidecar(lib->mod_root, tmp.name, tmp.title, sizeof(tmp.title));
+        if (metadata_map && tmp.source != RT_LAN_MAP_BUILTIN)
+            read_title_sidecar(meta_root, tmp.name, tmp.title, sizeof(tmp.title));
         char rel[RT_LAN_PATH_MAX];
         if (rel_prefix && *rel_prefix) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
         else snprintf(rel, sizeof(rel), "%s", ent->d_name);
@@ -283,7 +289,7 @@ static void scan_flat_maps(rt_lan_library *lib, const char *dir, const char *rel
         tmp.size = (uint64_t)st.st_size;
         tmp.source = source;
         snprintf(tmp.pack, sizeof(tmp.pack), "%s", pack);
-        if (source == RT_LAN_MAP_LOCAL) read_pack_sidecar(lib->mod_root, tmp.name, tmp.pack, sizeof(tmp.pack));
+        if (metadata_map) read_pack_sidecar(meta_root, tmp.name, tmp.pack, sizeof(tmp.pack));
         if (add_map(lib, &tmp, err, errsize) < 0) { *failed = 1; break; }
     }
     closedir(d);
@@ -579,6 +585,13 @@ int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
     if (!options->builtin_only) {
         snprintf(maps_dir, sizeof(maps_dir), "%s/maps", lib->mod_root);
         scan_flat_maps(lib, maps_dir, "maps", "local", RT_LAN_MAP_LOCAL, options->show_all, err, errsize, &failed);
+        if (!failed) {
+            char received_root[PATH_MAX], received_maps[PATH_MAX];
+            if (rt_lan_overlay_root(lib->mod_root, received_root, sizeof(received_root)) == 0 &&
+                snprintf(received_maps, sizeof(received_maps), "%s/maps", received_root) < (int)sizeof(received_maps))
+                scan_flat_maps(lib, received_maps, "maps", "local", RT_LAN_MAP_RECEIVED,
+                               options->show_all, err, errsize, &failed);
+        }
         if (!failed) {
             snprintf(workshop_cache, sizeof(workshop_cache), "%s/maps/workshop", lib->mod_root);
             scan_nested_maps(lib, workshop_cache, "maps", options->show_all, err, errsize, &failed);
@@ -1125,10 +1138,11 @@ int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *m
     return 0;
 }
 
-int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifest *manifest,
-                                      char *err, size_t errsize) {
+int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *dest_root,
+                                           const rt_lan_manifest *manifest,
+                                           char *err, size_t errsize) {
     if (err && errsize) err[0] = 0;
-    if (!mod_root || !manifest || manifest->map_builtin || !manifest->map_name[0]) return 0;
+    if (!mod_root || !dest_root || !manifest || manifest->map_builtin || !manifest->map_name[0]) return 0;
     char rel[RT_LAN_PATH_MAX];
     if (snprintf(rel, sizeof(rel), "maps/%s.bsp", manifest->map_name) >= (int)sizeof(rel)) return 0;
     const rt_lan_file *wanted = NULL;
@@ -1136,9 +1150,9 @@ int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifes
         if (!strcmp(manifest->files[i].path, rel)) { wanted = &manifest->files[i]; break; }
     if (!wanted) return 0;
     char root[PATH_MAX];
-    if (!realpath(mod_root, root)) {
-        if (mkdir_p(mod_root, err, errsize) < 0) return 0;
-        if (!realpath(mod_root, root)) return 0;
+    if (!realpath(dest_root, root)) {
+        if (mkdir_p(dest_root, err, errsize) < 0) return 0;
+        if (!realpath(dest_root, root)) return 0;
     }
     char dest[PATH_MAX];
     if (rt_lan_resolve_under_root(root, rel, 1, dest, sizeof(dest), err, errsize) < 0) return 0;
@@ -1178,6 +1192,11 @@ int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifes
     return reused;
 }
 
+int rt_lan_library_reuse_existing_map(const char *mod_root, const rt_lan_manifest *manifest,
+                                      char *err, size_t errsize) {
+    return rt_lan_library_reuse_existing_map_into(mod_root, mod_root, manifest, err, errsize);
+}
+
 int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *selected,
                                   size_t selected_count, const char *host,
                                   const char *state, const char *map_name, int udp_port,
@@ -1208,7 +1227,7 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
     }
     out->udp_port = udp_port > 0 ? udp_port : RT_LAN_UDP_PORT_DEFAULT;
 
-    int local_assets_done = 0;
+    int local_assets_done = 0, received_assets_done = 0;
     for (size_t i = 0; i < selected_count; ++i) {
         const rt_lan_map *m = &selected[i];
         if (m->source == RT_LAN_MAP_BUILTIN) continue;
@@ -1228,6 +1247,13 @@ int rt_lan_library_build_manifest(const rt_lan_library *lib, const rt_lan_map *s
                 rt_lan_manifest_free(out); return -1;
             }
             local_assets_done = 1;
+        } else if (m->source == RT_LAN_MAP_RECEIVED && !received_assets_done) {
+            char received_root[PATH_MAX];
+            if (rt_lan_overlay_root(lib->mod_root, received_root, sizeof(received_root)) < 0 ||
+                add_loose_assets(out, received_root, limits, err, errsize) < 0) {
+                rt_lan_manifest_free(out); return -1;
+            }
+            received_assets_done = 1;
         } else if (m->source == RT_LAN_MAP_STEAM_WORKSHOP) {
             // The item root is the BSP's parent, or its grandparent when the
             // BSP lives in the item's maps/ directory. This covers Workshop

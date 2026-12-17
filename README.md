@@ -127,9 +127,10 @@ in Steam with the account that owns it.
    command line tools if they are missing.
 2. Get the game's Linux binaries: click **Open Steam console** in the
    installer and paste the commands it shows: `download_depot 620 661 6767451192724244061`
-   and, for Portal 2, `download_depot 620 624` (its Windows `client.dll`)
-   (`220 224` for Half-Life 2, `400 404` for Portal). Wait for “Depot download
-   complete”.
+   (`220 224` for Half-Life 2, `400 404` for Portal). Portal 2 also offers
+   `download_depot 620 624` (its Windows `client.dll`), which is optional:
+   single-player works without it, while LAN co-op and joining Steam-hosted
+   servers need it. Wait for “Depot download complete”.
 3. When the installer has found them, tick the games and click **Build**
    (about 10 minutes each for Portal 2 and Portal, 10 to 20 for Half-Life 2),
    then open the game from the installer. The apps are in `~/Applications`.
@@ -181,11 +182,13 @@ Terminal instead of the installer, iPhone, and the details:
     of 7 December 2026, build 27196539). If the build still names a changed
     file after this download, quit Steam, move the `depot_661` folder and the
     `state_620_661.patch` file next to it out of the way, and download again;
-  - its Windows `client.dll` (depot 624): type `download_depot 620 624` in the
-    same console (a few MB), unless the game folder (`portal2/bin/client.dll`)
-    already has it. The engine compares its CRC at signon (LAN co-op and
-    Steam-hosted servers); `setup.sh` and the build tools copy it into the
-    game folder.
+  - its Windows `client.dll` (depot 624, optional): type `download_depot 620 624`
+    in the same console (a few MB), unless the game folder (`portal2/bin/client.dll`)
+    already has it. Single-player builds and plays without it; LAN co-op and
+    joining Steam-hosted servers need it for the signon CRC check. `setup.sh`
+    and the build tools only warn when it is missing and copy a real file into
+    Portal 2's user data (`.../Portal 2 Natif/userdata/portal2/bin/client.dll`),
+    never into the game folder; the LAN panel explains how to add it.
 - And/or Half-Life 2 on Steam:
   - the game data (the current version, with `hl2_complete/`): install it
     with Steam, or use `download_depot 220 221` in the Steam console (main

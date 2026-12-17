@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static char game_root[PATH_MAX], linux_root[PATH_MAX], user_root[PATH_MAX];
@@ -19,6 +20,85 @@ static _Atomic unsigned long generation = 1;   // incrémenté à chaque écritu
 unsigned long rt_paths_generation(void) { return generation; }
 void rt_paths_invalidate(void) { ++generation; }
 static int insensitive[3];                       // volume de chaque racine insensible à la casse
+static int within(const char *path, const char *root);
+static int absolute_path(const char *path, char *output);
+// LAN-only received map overlay: read in front of the normal layers only while
+// a LAN session is active. Never used for single-player or guest writes.
+static char lan_overlay_root[PATH_MAX];
+static _Atomic int lan_overlay_active;
+static int lan_overlay_seen_game;
+static uint64_t lan_overlay_started_ms;
+static pthread_mutex_t lan_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LAN_OVERLAY_PENDING_MS 60000ull
+static uint64_t overlay_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+}
+static int lan_overlay_snapshot(char out[PATH_MAX]) {
+    if (!lan_overlay_active) return 0;
+    int present = 0;
+    pthread_mutex_lock(&lan_overlay_lock);
+    if (lan_overlay_active && lan_overlay_root[0]) {
+        strcpy(out, lan_overlay_root);
+        present = 1;
+    }
+    pthread_mutex_unlock(&lan_overlay_lock);
+    return present;
+}
+int rt_paths_lan_overlay_activate(const char *root) {
+    if (!root || !*root || !user_root[0]) return -1;
+    char canonical[PATH_MAX], resolved[PATH_MAX];
+    if (absolute_path(root, canonical) || !realpath(canonical, resolved)) return -1;
+    // Only a folder inside the user data root may become a LAN overlay; never
+    // expose the game copy or an arbitrary host directory. Roots may still
+    // carry a symlinked prefix (for example /tmp on macOS).
+    char user_canonical[PATH_MAX], game_canonical[PATH_MAX];
+    if (!realpath(user_root, user_canonical)) return -1;
+    const char *game_root_check = realpath(game_root, game_canonical) ? game_canonical : game_root;
+    if (!within(resolved, user_canonical) || within(resolved, game_root_check)) return -1;
+    struct stat info;
+    if (stat(resolved, &info) != 0 || !S_ISDIR(info.st_mode)) return -1;
+    pthread_mutex_lock(&lan_overlay_lock);
+    snprintf(lan_overlay_root, sizeof(lan_overlay_root), "%s", resolved);
+    lan_overlay_seen_game = 0;
+    lan_overlay_started_ms = overlay_now_ms();
+    lan_overlay_active = 1;
+    pthread_mutex_unlock(&lan_overlay_lock);
+    generation++;
+    return 0;
+}
+int rt_paths_lan_overlay_deactivate(void) {
+    pthread_mutex_lock(&lan_overlay_lock);
+    int was = lan_overlay_active;
+    lan_overlay_active = 0;
+    lan_overlay_root[0] = 0;
+    lan_overlay_seen_game = 0;
+    lan_overlay_started_ms = 0;
+    pthread_mutex_unlock(&lan_overlay_lock);
+    if (was) generation++;
+    return was;
+}
+int rt_paths_lan_overlay_active(void) { return lan_overlay_active; }
+int rt_paths_lan_overlay_root(char out[PATH_MAX]) { return lan_overlay_snapshot(out); }
+void rt_paths_lan_overlay_poll(int game_ui_visible, uint64_t now_ms) {
+    if (!lan_overlay_active) return;
+    pthread_mutex_lock(&lan_overlay_lock);
+    if (lan_overlay_active) {
+        if (!game_ui_visible) {
+            lan_overlay_seen_game = 1;
+        } else if (lan_overlay_seen_game ||
+                   (now_ms > lan_overlay_started_ms &&
+                    now_ms - lan_overlay_started_ms > LAN_OVERLAY_PENDING_MS)) {
+            lan_overlay_active = 0;
+            lan_overlay_root[0] = 0;
+            lan_overlay_seen_game = 0;
+            lan_overlay_started_ms = 0;
+            generation++;
+        }
+    }
+    pthread_mutex_unlock(&lan_overlay_lock);
+}
 static int within(const char *path,const char *root) {
     size_t length=strlen(root);
     return length && !strncmp(path,root,length) && (!path[length] || path[length]=='/');
@@ -94,40 +174,67 @@ const char *rt_user_root(void) { return user_root; }
 const char *rt_game_root(void) { return game_root; }
 const char *rt_linux_root(void) { return linux_root; }
 // Anciennes versions : un fichier factice bin/client.dll dans la copie
-// utilisateur masquerait le vrai client.dll copié dans la copie du jeu (la
-// surcouche utilisateur est consultée en premier). Le contenu exact est connu :
-// on le retire au démarrage. Le vrai fichier vient du dépôt Steam 624 et est
-// copié dans la copie du jeu à la compilation (tools/client_dll.py).
-static void remove_client_dll_stub(void) {
+// utilisateur masquerait un vrai client.dll (la surcouche utilisateur est
+// consultée en premier). Le contenu exact est connu : on le retire au
+// démarrage. Le vrai fichier vient du dépôt Steam 624 et est copié dans la
+// surcouche utilisateur à la compilation (tools/client_dll.py), pas dans la
+// copie du jeu qui peut être une installation Steam partagée.
+static int client_dll_is_placeholder(const char *path) {
     static const char stub[] = "source-recomp client.dll crc placeholder\n";
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat info;
+    int match = !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size == (off_t)(sizeof(stub) - 1);
+    if (match) {
+        char buf[sizeof(stub)];
+        size_t got = 0;
+        while (got < sizeof(stub) - 1) {
+            ssize_t r = read(fd, buf + got, sizeof(stub) - 1 - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        match = got == sizeof(stub) - 1 && !memcmp(buf, stub, sizeof(stub) - 1);
+    }
+    close(fd);
+    return match;
+}
+static int client_dll_is_real(const char *path) {
+    struct stat info;
+    return !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && !client_dll_is_placeholder(path);
+}
+static void remove_client_dll_stub(void) {
     static const char *const relatives[] = {"portal2/bin/client.dll", "bin/client.dll"};
     for (size_t i = 0; i < sizeof(relatives) / sizeof(*relatives); ++i) {
         char path[PATH_MAX];
         int n = snprintf(path, sizeof(path), "%s/%s", user_root, relatives[i]);
         if (n <= 0 || n >= (int)sizeof(path)) continue;
-        int fd = open(path, O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) continue;
-        struct stat info;
-        int match = !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size == (off_t)(sizeof(stub) - 1);
-        if (match) {
-            char buf[sizeof(stub)];
-            size_t got = 0;
-            while (got < sizeof(stub) - 1) {
-                ssize_t r = read(fd, buf + got, sizeof(stub) - 1 - got);
-                if (r <= 0) break;
-                got += (size_t)r;
-            }
-            match = got == sizeof(stub) - 1 && !memcmp(buf, stub, sizeof(stub) - 1);
-        }
-        close(fd);
-        if (match) unlink(path);
+        if (client_dll_is_placeholder(path)) unlink(path);
     }
+}
+// Portal 2 only: the LAN panel needs to know whether the real Windows
+// client.dll is available (user overlay or game copy). Other games do not
+// have this signon CRC requirement.
+int rt_client_dll_present(void) {
+    const rt_game_profile *profile = rt_game_profile_current();
+    if (profile && profile->name && strcmp(profile->name, "portal2")) return 1;
+    static const char relative[] = "portal2/bin/client.dll";
+    char path[PATH_MAX];
+    const char *roots[2] = {user_root, game_root};
+    for (size_t i = 0; i < 2; ++i) {
+        if (!roots[i][0]) continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", roots[i], relative);
+        if (n > 0 && n < (int)sizeof(path) && client_dll_is_real(path)) return 1;
+    }
+    return 0;
 }
 int rt_paths_init(const char *game,const char *linux,const char *user) {
     ++generation;   // nouvelles racines : caches invalides
     if(!realpath(game,game_root) || !realpath(linux,linux_root))return -1;
     if(absolute_path(user,user_root))return -1;
     if(mkdir(user_root,0755) && errno!=EEXIST)return -1;
+    pthread_mutex_lock(&lan_overlay_lock);
+    lan_overlay_active=0; lan_overlay_root[0]=0; lan_overlay_seen_game=0; lan_overlay_started_ms=0;
+    pthread_mutex_unlock(&lan_overlay_lock);
     remove_client_dll_stub();
     const char *roots[3]={game_root,linux_root,user_root};
     for(int i=0;i<3;++i)insensitive[i]=pathconf(roots[i],_PC_CASE_SENSITIVE)==0;
@@ -236,6 +343,16 @@ static const char *read_path_uncached(const char *path) {
     const char *relative=canonical+strlen(game_root); while(*relative=='/')++relative;
     if(reserved(relative)){errno=ENOENT;return NULL;}
     char *result=buffer();
+    char lan_root[PATH_MAX];
+    if(lan_overlay_snapshot(lan_root)){
+        int lan_count=snprintf(result,PATH_MAX,"%s/%s",lan_root,relative);
+        if(lan_count<0 || lan_count>=PATH_MAX){errno=ENAMETOOLONG;return NULL;}
+#if TARGET_OS_IPHONE
+        {const char *c=rt_ios_case_path(result,strlen(lan_root)); if(c && c!=result)strcpy(result,c);}
+#endif
+        struct stat lan_info;
+        if(!stat(result,&lan_info) && (!S_ISDIR(lan_info.st_mode) || access(canonical,F_OK)))return result;
+    }
     int count=snprintf(result,PATH_MAX,"%s/%s",user_root,relative);
     if(count<0 || count>=PATH_MAX){errno=ENAMETOOLONG;return NULL;}
     const char *linked;
@@ -275,6 +392,19 @@ static const char *relative_parent(const char *relative,size_t length) {
 // Répertoire présent dans une source originale et non supprimé par l'invité.
 static int lower_directory(const char *relative) {
     if(rt_path_is_whiteout(relative)==1)return 0;
+    char lan_root[PATH_MAX];
+    if(lan_overlay_snapshot(lan_root)){
+        char lan_path[PATH_MAX], lan_info_path[PATH_MAX];
+        int n=snprintf(lan_path,sizeof(lan_path),"%s/%s",lan_root,relative);
+        if(n>0 && n<(int)sizeof(lan_path)){
+            strcpy(lan_info_path,lan_path);
+#if TARGET_OS_IPHONE
+            const char *c=rt_ios_case_path(lan_info_path,strlen(lan_root)); if(c)snprintf(lan_path,sizeof(lan_path),"%s",c);
+#endif
+            struct stat lan_info;
+            if(!stat(lan_path,&lan_info) && S_ISDIR(lan_info.st_mode))return 1;
+        }
+    }
     char lower[2][PATH_MAX];int count=rt_path_lower(relative,lower);
     struct stat info;
     for(int i=0;i<count;++i){

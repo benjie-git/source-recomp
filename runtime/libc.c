@@ -297,17 +297,23 @@ int rt_dir_entries(const char *path, RtDirEntry **entries, size_t *count) {
     return result;
 }
 static int dir_entries_uncached(const char *path, RtDirEntry **entries, size_t *count) {
-    char relative[PATH_MAX], sources[3][PATH_MAX];
+    char relative[PATH_MAX], sources[4][PATH_MAX];
     int inside = rt_path_relative(path, relative), source_count = 0;
     if (inside < 0) return -1;
+    int lan_present = 0;
     if (inside) {
         // Même règle que rt_read_path : le répertoire doit être visible.
         const char *visible = rt_read_path(path); struct stat info;
         if (!visible) return -1;
         if (stat(visible, &info)) return -1;
         if (!S_ISDIR(info.st_mode)) { errno = ENOTDIR; return -1; }
-        if (rt_path_overlay(relative, sources[0])) return -1;
-        source_count = 1;
+        char lan_root[PATH_MAX];
+        if (rt_paths_lan_overlay_root(lan_root)) {
+            int n = snprintf(sources[0], sizeof(sources[0]), "%s/%s", lan_root, relative);
+            if (n > 0 && n < (int)sizeof(sources[0])) { lan_present = 1; source_count = 1; }
+        }
+        if (rt_path_overlay(relative, sources[source_count])) return -1;
+        ++source_count;
         char lower[2][PATH_MAX]; int lower_count = rt_path_lower(relative, lower);
         for (int i = 0; i < lower_count; ++i) strcpy(sources[source_count++], lower[i]);
     } else {
@@ -316,6 +322,7 @@ static int dir_entries_uncached(const char *path, RtDirEntry **entries, size_t *
     }
     Listing l = {0};
     int opened = 0;
+    int user_index = lan_present ? 1 : 0;
     for (int i = 0; i < source_count; ++i) {
         DIR *dir = opendir(sources[i]);
         if (!dir) {
@@ -326,11 +333,14 @@ static int dir_entries_uncached(const char *path, RtDirEntry **entries, size_t *
         struct dirent *entry;
         for (errno = 0; (entry = readdir(dir)); errno = 0) {
             if (listing_has(&l, entry->d_name)) continue;
-            // Les sources originales (i > 0) respectent les suppressions ;
-            // la copie utilisateur cache seulement le répertoire des marques.
-            if (inside && (i ? rt_path_hidden_name(relative, entry->d_name)
-                             : !*relative && !strcmp(entry->d_name, RT_WHITEOUTS))) continue;
-            if (inside && rt_path_is_game_source(sources[i])) {
+            // Les sources originales respectent les suppressions ; la copie
+            // utilisateur cache seulement le répertoire des marques. La
+            // surcouche LAN est prioritaire pendant la session.
+            int is_lan = lan_present && i == 0;
+            if (inside && !is_lan &&
+                (i == user_index ? (!*relative && !strcmp(entry->d_name, RT_WHITEOUTS))
+                                 : rt_path_hidden_name(relative, entry->d_name))) continue;
+            if (inside && !is_lan && rt_path_is_game_source(sources[i])) {
                 char child[PATH_MAX];
                 int length = snprintf(child, sizeof(child), "%s%s%s", relative, *relative ? "/" : "", entry->d_name);
                 if (length < 0 || length >= (int)sizeof(child) || rt_path_windows_binary(child)) continue;

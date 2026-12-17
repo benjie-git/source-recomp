@@ -57,9 +57,14 @@ in the first slot (`runtime/ios/touch_controls.m`).
 
 Two copies of the game on the same network can play co-op without a Steam lobby.
 Both the Mac and iOS **LAN Co-op** panels have **Host** and **Join** tabs.
-On the Mac the panel is reachable from the menu button and can be opened or
-closed at any time (including while playing) with **F8**. On iPhone/iPad it is
-shown only when **LAN Co-op** is enabled in the app's Settings page.
+On the Mac the panel can always be opened or closed at any time (including
+while playing) with **F8**. The floating **LAN Co-op** menu button is hidden by
+default; open the panel with **F8** and tick **Show LAN Co-op button** to enable
+it. On iPhone/iPad the panel is shown only when **LAN Co-op** is enabled in the
+app's Settings page. On both platforms `P2_LAN_UI=1` (environment variable)
+enables the UI by default as a launch/dev fallback: the floating Mac button,
+or the iOS panel when the Settings switch was never set; `P2_LAN_UI=0` keeps
+it off unless toggled in the UI/Settings.
 
 The Host tab has **Built-in maps** and **Workshop maps** tabs. The built-in map
 list is generated from the installed VPK files, so both sides already have the
@@ -71,8 +76,13 @@ levels needs no HTTP server; for Workshop maps the host serves missing files
 only until the joining device has downloaded them, then closes the HTTP server.
 
 Whenever a Mac or iOS client downloads a map from a LAN host, it saves the
-map and its pack/title metadata in its own user overlay. It then appears in
-that device's **Workshop maps** tab and can be hosted later to another device.
+map, assets and pack/title metadata in a dedicated `lan_coop/received` folder
+inside its user data (not the normal user overlay, which single-player reads).
+That folder is only exposed while a LAN map session is active, so files
+received from a host cannot override game or single-player assets. Received
+maps appear in that device's **Workshop maps** tab under LAN received and can
+be hosted later to another device; use **Import** to add a map to the normal
+local library if you want it in single-player.
 
 - Choose a level or Workshop map and **Host selected**. The host shows a
   pairing code; the joining device must enter it before downloading or
@@ -90,7 +100,8 @@ that device's **Workshop maps** tab and can be hosted later to another device.
   address even when both copies run on the same Mac: `127.0.0.1` does not reach
   the other copy.
 
-On iPhone/iPad, enable **LAN Co-op** in the app's Settings switch. The
+On Mac, enable **Show LAN Co-op button** in the panel (or use **F8**). On
+iPhone/iPad, enable **LAN Co-op** in the app's Settings switch. The
 **Join LAN Game** button then appears in the game menus. iOS asks once for
 local network access: allow it. The panel can host built-in levels (and
 Workshop maps already downloaded over LAN), or join a nearby Mac; touch
@@ -233,12 +244,15 @@ free Apple developer accounts cannot sign: it would need a paid account.
   (`tools/localconfig.py`; `P2_HOST_PREFIX` overrides it, the Makefile reads
   it too): `setup.sh` sets it to the prebuilt bundle when Homebrew lacks
   them, and removes it to build against `/opt/homebrew`.
-- `windows_root` is Portal 2's Windows-binaries depot (Steam depot 624,
-  `download_depot 620 624`). The build tools copy its `portal2/bin/client.dll`
-  into the game copy (and delete the placeholder earlier versions left in the
-  user data): the Linux engine checks that file's CRC at signon for LAN co-op
-  and Steam servers. A Windows Steam install already has it in `game_root`;
-  without it `setup.sh` asks for depot 624.
+- `windows_root` is Portal 2's optional Windows-binaries depot (Steam depot
+  624, `download_depot 620 624`). The build tools copy its real
+  `portal2/bin/client.dll` into the user data (`<user_dir>/portal2/bin/client.dll`,
+  never `game_root`, which may be a shared Steam install) and delete the
+  placeholder earlier versions left there: the Linux engine checks that file's
+  CRC at signon for LAN co-op and Steam servers. Single-player works without
+  it; `setup.sh`, the installer and the build tools only warn, and the LAN
+  panel explains how to add it. A Windows Steam install already has it in
+  `game_root`, which the build also accepts as a source.
 - `depot_id` is written by `setup.sh` for information only: nothing in the
   repository reads it.
 

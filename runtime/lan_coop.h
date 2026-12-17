@@ -16,6 +16,11 @@
 #define RT_LAN_DEFAULT_MAX_FILE (1024ull * 1024ull * 1024ull)
 #define RT_LAN_DEFAULT_MAX_TOTAL (4ull * 1024ull * 1024ull * 1024ull)
 
+// Received/staged LAN map files live in a dedicated overlay under the normal
+// user mod root; runtime/paths.c exposes it only while a LAN session is active.
+#define RT_LAN_OVERLAY_DIR "lan_coop/received"
+int rt_lan_overlay_root(const char *mod_root, char *out, size_t out_size);
+
 typedef struct {
     uint64_t max_file;
     uint64_t max_total;

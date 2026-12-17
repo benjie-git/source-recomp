@@ -3,6 +3,7 @@
 #include "checks.h"
 #include <ctype.h>
 #include "posix.h"
+#include "game_profile.h"
 #include "game_data.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -104,6 +105,56 @@ static void cleanup(void) {
     char command[PATH_MAX + 16]; snprintf(command, sizeof(command), "rm -rf '%s'", root);
     assert(!system(command));
 }
+
+RT_CHECK(posix_lan_overlay_only_during_session) {
+    setup();
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/maps", game); assert(!mkdir(path, 0755));
+    put(game, "maps/mp_coop_lan.bsp", "game-map");
+    put(game, "maps/base.bsp", "base");
+    snprintf(path, sizeof(path), "%s/maps", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "maps/other.bsp", "user");
+    char received[PATH_MAX];
+    snprintf(received, sizeof(received), "%s/portal2/lan_coop/received", user);
+    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/lan_coop", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    assert(!mkdir(received, 0755));
+    snprintf(path, sizeof(path), "%s/maps", received); assert(!mkdir(path, 0755));
+    put(received, "maps/mp_coop_lan.bsp", "received-map");
+    put(received, "maps/extra.bsp", "extra");
+    char gp[PATH_MAX]; snprintf(gp, sizeof(gp), "%s", game_path("maps/mp_coop_lan.bsp"));
+    char buf[64];
+    assert(!rt_paths_lan_overlay_active());
+    const char *resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
+    char names[256];
+    listing("maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
+    // The overlay cannot point outside the user data root.
+    assert(rt_paths_lan_overlay_activate(game) < 0);
+    assert(rt_paths_lan_overlay_activate(received) == 0 && rt_paths_lan_overlay_active());
+    resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "received-map"));
+    listing("maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,extra.bsp,mp_coop_lan.bsp,other.bsp"));
+    // Leaving for the game UI (disconnect) turns the LAN overlay off again.
+    rt_paths_lan_overlay_poll(1, 1000);
+    assert(rt_paths_lan_overlay_active());
+    rt_paths_lan_overlay_poll(0, 1100);
+    assert(rt_paths_lan_overlay_active());
+    rt_paths_lan_overlay_poll(1, 1200);
+    assert(!rt_paths_lan_overlay_active());
+    resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
+    listing("maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
+    // A session that never reaches the game is dropped after the pending timeout.
+    assert(rt_paths_lan_overlay_activate(received) == 0);
+    rt_paths_lan_overlay_poll(1, 1000000000000ull);
+    assert(!rt_paths_lan_overlay_active());
+    cleanup();
+}
+
 
 RT_CHECK(posix_errno_table_is_linux) {
     assert(rt_linux_errno(EAGAIN) == 11 && rt_linux_errno(EDEADLK) == 35);
@@ -577,6 +628,31 @@ RT_CHECK(posix_legacy_client_dll_placeholder_is_removed) {
     errno = 0; assert(access(path, F_OK) != 0 && errno == ENOENT);
     snprintf(path, sizeof(path), "%s/dir/client.dll", user);
     assert(access(path, F_OK) == 0);
+    cleanup();
+}
+
+RT_CHECK(posix_client_dll_presence) {
+    setup();
+    rt_game_profile_set_current("portal2");
+    char path[PATH_MAX];
+    assert(!rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2/bin", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "portal2/bin/client.dll", "source-recomp client.dll crc placeholder\n");
+    assert(!rt_client_dll_present());
+    put(user, "portal2/bin/client.dll", "real-client-dll");
+    assert(rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2/bin/client.dll", user); unlink(path);
+    assert(!rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2", game); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/bin", game); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(game, "portal2/bin/client.dll", "source-recomp client.dll crc placeholder\n");
+    assert(!rt_client_dll_present());
+    put(game, "portal2/bin/client.dll", "real-client-dll");
+    assert(rt_client_dll_present());
+    rt_game_profile_set_current("hl2");
+    snprintf(path, sizeof(path), "%s/portal2/bin/client.dll", game); unlink(path);
+    assert(rt_client_dll_present()); // other games have no client.dll requirement
+    rt_game_profile_set_current("portal2");
     cleanup();
 }
 

@@ -224,6 +224,10 @@ portal2_data_ready() {
     local item="$1/portal2_dlc2/scripts/editoritems.txt"
     [ -f "$1/portal2/pak01_dir.vpk" ] && [ -d "$1/platform" ] && [ -f "$item" ] && [ -r "$item" ] && [ -s "$item" ]
 }
+has_real_client_dll() {  # folder -> 0 when it has a non-placeholder portal2/bin/client.dll
+    local file="$1/portal2/bin/client.dll"
+    [ -n "$1" ] && [ -s "$file" ] && ! grep -q "source-recomp client.dll crc placeholder" "$file" 2>/dev/null
+}
 
 # Portal Stories: Mel's gameinfo.txt also mounts portal2/, portal2_dlc2/ and
 # platform/. A Steam install has them; data depot 317401 alone only has
@@ -288,10 +292,9 @@ locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX FOU
                     && { FOUND_LINUX="$c"; break; }
             done
         fi
-        if [ -n "$FOUND_GAME" ] && [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ]; then
+        if [ -n "$FOUND_GAME" ]; then
             for c in "$(config_get portal2 windows_root)" "$(find_depot 620 624)"; do
-                [ -n "$c" ] && [ -f "$c/portal2/bin/client.dll" ] && [ -s "$c/portal2/bin/client.dll" ] \
-                    && { FOUND_WINDOWS="$c"; break; }
+                if [ -n "$c" ] && has_real_client_dll "$c"; then FOUND_WINDOWS="$c"; break; fi
             done
         fi
     elif [ "$1" = hl2 ]; then   # Steam install or data depot 221, Linux binaries from depot 224
@@ -356,13 +359,13 @@ check_game() {  # game id -> dies unless FOUND_GAME and FOUND_LINUX are that gam
   'Depot download complete', then re-run (or pass that folder as the second argument)."
         [ -f "$FOUND_LINUX/bin/linux32/engine.so" ] && [ -f "$FOUND_LINUX/portal2/bin/linux32/server.so" ] \
             || die "$FOUND_LINUX does not look like depot 661 (no bin/linux32/engine.so or portal2/bin/linux32/server.so)"
-        if [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ]; then
-            [ -n "$FOUND_WINDOWS" ] || die "Portal 2's Windows client binary (client.dll) not found: LAN co-op and Steam servers check its CRC at signon.
-  open steam://open/console, type: download_depot 620 624, wait for
-  'Depot download complete', then re-run (a Windows Steam install already has
-  portal2/bin/client.dll in its game folder)."
-            [ -f "$FOUND_WINDOWS/portal2/bin/client.dll" ] && [ -s "$FOUND_WINDOWS/portal2/bin/client.dll" ] \
-                || die "$FOUND_WINDOWS does not look like depot 624 (no portal2/bin/client.dll)"
+        if [ -n "$FOUND_WINDOWS" ]; then
+            has_real_client_dll "$FOUND_WINDOWS" \
+                || warn "$FOUND_WINDOWS does not look like depot 624 (no real portal2/bin/client.dll)"
+        elif ! has_real_client_dll "$FOUND_GAME" && ! has_real_client_dll "$(config_get portal2 user_dir)"; then
+            warn "Portal 2's Windows client.dll (portal2/bin/client.dll) was not found. The game still builds and single-player works, but LAN co-op and joining Steam-hosted servers need it for the signon CRC check.
+  To add it later: open steam://open/console, type download_depot 620 624, wait for
+  'Depot download complete', then re-run ./setup.sh --game portal2 (the build copies it into the user data folder, not the game folder)."
         fi
     elif [ "$1" = hl2 ]; then
         [ -n "$FOUND_GAME" ] || die "Half-Life 2 data not found. Install it with Steam (the current version, with hl2_complete/),
@@ -457,7 +460,6 @@ else
         locate "$id"
         if [ -n "$FOUND_GAME" ] && [ -n "$FOUND_LINUX" ] \
             && { [ "$id" != portal2 ] || portal2_data_ready "$FOUND_GAME"; } \
-            && { [ "$id" != portal2 ] || [ -n "$FOUND_WINDOWS" ] || [ -s "$FOUND_GAME/portal2/bin/client.dll" ]; } \
             && { [ "$id" != mel ] || mel_shared_ready "$FOUND_GAME"; }; then
             check_game "$id"
             SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX"); WINDOW_DIRS+=("$FOUND_WINDOWS")
@@ -479,7 +481,7 @@ for i in "${!SELECTED[@]}"; do
     echo "  game data:      ${GAME_DIRS[$i]}"
     echo "  Linux binaries: ${LINUX_DIRS[$i]}"
     if [ "${SELECTED[$i]}" = portal2 ] && [ -n "${WINDOW_DIRS[$i]:-}" ]; then
-        echo "  Windows client.dll: ${WINDOW_DIRS[$i]}"
+        echo "  Windows client.dll (optional): ${WINDOW_DIRS[$i]}"
     fi
 done
 SKIPPED_NOTE=""
@@ -489,9 +491,6 @@ for id in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
     if [ "$id" = portal2 ] && ! portal2_data_ready "$FOUND_GAME"; then
         SKIPPED_NOTE="Portal 2 skipped: incomplete game data in $FOUND_GAME (check portal2_dlc2/scripts/editoritems.txt).
   Restore the Steam game data or download_depot 620 621, then re-run."
-    elif [ "$id" = portal2 ] && [ -n "$FOUND_LINUX" ] && [ ! -s "$FOUND_GAME/portal2/bin/client.dll" ] && [ -z "$FOUND_WINDOWS" ]; then
-        SKIPPED_NOTE="Portal 2 skipped: its Windows client.dll was not found (needed for LAN co-op and Steam servers).
-  open steam://open/console, type: download_depot 620 624, wait for 'Depot download complete', then re-run."
     elif [ "$id" = mel ] && ! mel_shared_ready "$FOUND_GAME"; then
         SKIPPED_NOTE="Portal Stories: Mel skipped: $FOUND_GAME has no $(mel_missing_dirs "$FOUND_GAME" | tr '\n' ' ')folder and Portal 2's
   game data was not found. Install Portal 2 with Steam (or download_depot 620 621), then re-run."
@@ -864,8 +863,8 @@ for i in range(0, len(game_args), 5):
         target = sections.setdefault(name, {})
     target.update(game_root=os.path.normpath(game), linux_root=os.path.normpath(linux),
                   steam_api_dylib=os.path.normpath(dylib))
-    # Windows binaries depot (depot 624): its portal2/bin/client.dll is copied
-    # into the game copy at build time (tools/client_dll.py).
+    # Windows binaries depot (depot 624, optional): its portal2/bin/client.dll
+    # is copied into the user overlay at build time (tools/client_dll.py).
     if windows:
         target['windows_root'] = os.path.normpath(windows)
     else:

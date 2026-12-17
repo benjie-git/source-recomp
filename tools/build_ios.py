@@ -90,10 +90,7 @@ def main():
     if tuple(int(n) for n in sdk_version.split('.')[:2]) < (27, 1):
         print(f"attention : SDK {target['sdk']} {sdk_version} (< 27.1) : l'iPhone Duo affichera l'app dans un "
               "cadre de compatibilité ; Xcode 27.1 ou plus pour la prendre en charge.", file=sys.stderr)
-    try:
-        client_dll.install(config)
-    except client_dll.MissingClientDll as exc:
-        sys.exit(str(exc).rstrip())
+    client_dll.install_or_warn(config)
     started = time.time()
     problem = build_game.gameprep.prep_problem(config, args.layout.parent)
     if problem:

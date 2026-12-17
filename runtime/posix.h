@@ -74,9 +74,16 @@ int rt_access_cached(const char *path, int mode);   // 0, -1 (errno), -2 non mé
 
 // Canonical overlay roots, shared with native compiler child processes.
 const char *rt_user_root(void);
+int rt_client_dll_present(void);
 const char *rt_game_root(void);
 const char *rt_linux_root(void);
 
 int rt_canonical_game_path(const char *path, char output[PATH_MAX]);
 
 void rt_paths_invalidate(void);
+// LAN-only received/staged map overlay (read-only, active only during a LAN session).
+int rt_paths_lan_overlay_activate(const char *root);
+int rt_paths_lan_overlay_deactivate(void);
+int rt_paths_lan_overlay_active(void);
+int rt_paths_lan_overlay_root(char out[PATH_MAX]);
+void rt_paths_lan_overlay_poll(int game_ui_visible, uint64_t now_ms);
