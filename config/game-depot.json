@@ -31,7 +31,7 @@
     "bin/linux32/vguimatsurface.so": "b1eee93d49c743188d7a8bc9a30345fb0ff6d8a1eec77e5528216999ea64c1cd",
     "bin/linux32/vphysics.so": "b3eb34787e1ac1d48ee6aad04186bf6d07981adedfeb88fd788cb0259339ebf2",
     "bin/linux32/vscript.so": "a444a966bdf58ca44de3866ee7800dbcf97c0be306f9fe92752a246a04c64792",
-    "portal2/bin/linux32/client.so": "4cb316af4e50050f719ecb2aa2269a712373ddd2b079d9c1680f54fa619b185a",
+    "portal2/bin/linux32/client.so": "4fac338d52f587c0582eae527e6f1ecb000dbed19d160e75209b60bf3e603d76",
     "portal2/bin/linux32/matchmaking.so": "7d3ada29db7fc7e4493d42fae7281ba94ca3a7c27b4378fd06ce329a19b0b3a9",
     "portal2/bin/linux32/server.so": "ff9c09b4a49bbd6f4070e1aad97874a84315049384274341cff08ec95baaa15f",
     "portal2_linux": "c07135ba6066deaa5a01de7d5398ae402faf71957d78faf7cb466a5b73643606"

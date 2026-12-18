@@ -335,9 +335,19 @@ void *steam_proxy_host(uint32_t proxy) {
 // ISteamGameCoordinator001 : SendMessage, IsMessageAvailable, RetrieveMessage.
 static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) {
     unsigned slot;
-    if (!strcmp(name, "SteamInput006::slot17") || !strcmp(name, "SteamInput006::slot21") ||
-        !strcmp(name, "SteamInput006::slot29")) {
-        // Steam Input returns these structures by value. C++ i386 uses a
+    // Digital, analog and motion data: SteamInput006 slots 17, 21, 29 (Half-Life 2),
+    // SteamController008 slots 12, 15, 20 (Portal 2, called once Steam reports a
+    // controller); no flat function in SDK 1.53a for the latter.
+    static const struct { const char *name; unsigned digital, analog, motion; } by_value[] = {
+        {"SteamInput006::slot", 17, 21, 29}, {"SteamController008::slot", 12, 15, 20},
+    };
+    for (size_t i = 0; i < sizeof(by_value) / sizeof(by_value[0]); ++i) {
+        size_t prefix = strlen(by_value[i].name);
+        if (strncmp(name, by_value[i].name, prefix)) continue;
+        char *end;
+        unsigned long which = strtoul(name + prefix, &end, 10);
+        if (*end || (which != by_value[i].digital && which != by_value[i].analog && which != by_value[i].motion)) break;
+        // These structures are returned by value. C++ i386 uses a
         // hidden result pointer even for the two-byte digital result; ARM64
         // uses its own structure-return ABI. The compiler translates the host
         // call when the function pointer has the actual return type.
@@ -349,17 +359,17 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
         if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
         uint64_t pad = R64(a);
         void **methods = *(void ***)host;
-        if (!strcmp(name, "SteamInput006::slot17")) {
+        if (which == by_value[i].digital) {
             typedef Digital (*Fn)(void *, uint64_t, uint64_t);
-            Digital value = ((Fn)methods[17])(host, pad, R64(a + 8));
+            Digital value = ((Fn)methods[which])(host, pad, R64(a + 8));
             memcpy(rt_write_span(c, out, sizeof(value)), &value, sizeof(value));
-        } else if (!strcmp(name, "SteamInput006::slot21")) {
+        } else if (which == by_value[i].analog) {
             typedef Analog (*Fn)(void *, uint64_t, uint64_t);
-            Analog value = ((Fn)methods[21])(host, pad, R64(a + 8));
+            Analog value = ((Fn)methods[which])(host, pad, R64(a + 8));
             memcpy(rt_write_span(c, out, sizeof(value)), &value, sizeof(value));
         } else {
             typedef Motion (*Fn)(void *, uint64_t);
-            Motion value = ((Fn)methods[29])(host, pad);
+            Motion value = ((Fn)methods[which])(host, pad);
             memcpy(rt_write_span(c, out, sizeof(value)), &value, sizeof(value));
         }
         c->eax = out;
@@ -928,12 +938,21 @@ static int steam_shim(CPU *c, const char *name) {
     } else if (!strcmp(name, "SteamInternal_GameServer_Init")) {
         // (uint32 unIP, uint16 usLegacySteamPort, uint16 usGamePort, uint16 usQueryPort,
         //  EServerMode eServerMode, const char *pchVersionString) ; six arguments dans la dylib.
+        // Les SDK 1.60+ (seuls disponibles sur Linux arm64) ne l'exportent plus : même appel
+        // par _V2, sans le port Steam hérité, sans liste de versions à vérifier, 0 = succès.
+        void *handle = open_library();
         bool (*init)(uint32_t, uint16_t, uint16_t, uint16_t, int32_t, const char *) =
-            FLAT(bool (*)(uint32_t, uint16_t, uint16_t, uint16_t, int32_t, const char *), name);
+            handle ? (bool (*)(uint32_t, uint16_t, uint16_t, uint16_t, int32_t, const char *))dlsym(handle, name) : NULL;
+        int32_t (*init_v2)(uint32_t, uint16_t, uint16_t, int32_t, const char *, const char *, char *) = init ? NULL :
+            FLAT(int32_t (*)(uint32_t, uint16_t, uint16_t, int32_t, const char *, const char *, char *),
+                 "SteamInternal_GameServer_Init_V2");
         const char *version = steam_in_string(c, arg(c, 5));
+        char message[STEAM_ERR_MSG] = "";
         Capture capture; capture_begin(&capture);
-        bool ok = init(arg(c, 0), (uint16_t)arg(c, 1), (uint16_t)arg(c, 2), (uint16_t)arg(c, 3), (int32_t)arg(c, 4), version);
+        bool ok = init ? init(arg(c, 0), (uint16_t)arg(c, 1), (uint16_t)arg(c, 2), (uint16_t)arg(c, 3), (int32_t)arg(c, 4), version)
+                       : init_v2(arg(c, 0), (uint16_t)arg(c, 2), (uint16_t)arg(c, 3), (int32_t)arg(c, 4), version, "\0", message) == 0;
         capture_end(&capture);
+        if (!ok && message[0]) fprintf(stderr, "steam: SteamGameServer_InitEx failed: %s\n", message);
         if (ok) enable_manual_dispatch(c);
         c->eax = ok;
     } else return 0;

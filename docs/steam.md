@@ -92,9 +92,9 @@ slot and reason. `SteamGameCoordinator001` and `SteamGameStats001` (not in the S
 flat functions: `virtual_bridge` in `steam.c` calls the host object's virtual methods directly
 (ARM64 C++ ABI) for `SendMessage`/`IsMessageAvailable`/`RetrieveMessage` and for the 13
 `ISteamGameStats` methods; the same path serves `ISteamUtils::GetCSERIPPort` (slot 7, no flat
-function) and the three `SteamInput006` methods that return a structure by value (slots 17, 21
-and 29: digital and analog action data, motion data), where i386 passes a hidden result pointer
-and ARM64 uses its own structure-return ABI. `SetWarningMessageHook` (`ISteamClient`, `ISteamUtils`) is bridged: the host hook
+function) and the three methods of `SteamInput006` (slots 17, 21 and 29) and `SteamController008`
+(slots 12, 15 and 20) that return a structure by value (digital and analog action data, motion
+data), where i386 passes a hidden result pointer and ARM64 uses its own structure-return ABI. `SetWarningMessageHook` (`ISteamClient`, `ISteamUtils`) is bridged: the host hook
 copies the message into guest memory, masks SteamIDs and calls the guest function.
 
 Puzzle Maker publishing goes through `STEAMREMOTESTORAGE_INTERFACE_VERSION016`.
