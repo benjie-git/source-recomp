@@ -181,25 +181,29 @@ static TestMotion fake_motion(Fake *self, uint64_t pad) {
     return (TestMotion){{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f}};
 }
 
-RT_CHECK(steam_input_struct_results_cross_abis) {
+// Digital, analog and motion slots of one interface version, in that order.
+static void check_struct_results(const char *version, const unsigned slots[3]) {
     CPU c; rt_cpu_reset(&c);
-    uint32_t input = steam_proxy(&c, &fake_input, "SteamInput006");
-    input_vtable[17] = (void *)fake_digital;
-    input_vtable[21] = (void *)fake_analog;
-    input_vtable[29] = (void *)fake_motion;
-    const unsigned slots[] = {17, 21, 29};
+    uint32_t input = steam_proxy(&c, &fake_input, version);
+    input_vtable[slots[0]] = (void *)fake_digital;
+    input_vtable[slots[1]] = (void *)fake_analog;
+    input_vtable[slots[2]] = (void *)fake_motion;
     for (unsigned i = 0; i < 3; ++i) {
         rt_cpu_reset(&c); c.esp = STACK;
-        if (slots[i] != 29) { PUSH(&c, 0x88776655); PUSH(&c, 0x44332211); }
+        if (i != 2) { PUSH(&c, 0x88776655); PUSH(&c, 0x44332211); }
         PUSH(&c, 0x11223344); PUSH(&c, 0x55667788); PUSH(&c, input); PUSH(&c, SCRATCH);
         uint32_t before = c.esp;
         memset(GPTR(SCRATCH), 0xcc, 48);
         rt_call(&c, R32(R32(input) + 4 * slots[i]), RT_RETURN_SENTINEL);
         assert(c.esp == before + 4 && c.eax == SCRATCH);
-        if (slots[i] == 17) assert(R8(SCRATCH) == 1 && R8(SCRATCH + 1) == 1 && R8(SCRATCH + 2) == 0xcc);
-        if (slots[i] == 21) assert(R32(SCRATCH) == 3 && RF(SCRATCH + 4) == 0.5f && RF(SCRATCH + 8) == -0.25f && R8(SCRATCH + 12) == 1 && R8(SCRATCH + 13) == 0xcc);
-        if (slots[i] == 29) assert(RF(SCRATCH) == 1.0f && RF(SCRATCH + 36) == 10.0f && R8(SCRATCH + 40) == 0xcc);
+        if (i == 0) assert(R8(SCRATCH) == 1 && R8(SCRATCH + 1) == 1 && R8(SCRATCH + 2) == 0xcc);
+        if (i == 1) assert(R32(SCRATCH) == 3 && RF(SCRATCH + 4) == 0.5f && RF(SCRATCH + 8) == -0.25f && R8(SCRATCH + 12) == 1 && R8(SCRATCH + 13) == 0xcc);
+        if (i == 2) assert(RF(SCRATCH) == 1.0f && RF(SCRATCH + 36) == 10.0f && R8(SCRATCH + 40) == 0xcc);
     }
+}
+RT_CHECK(steam_input_struct_results_cross_abis) {
+    check_struct_results("SteamInput006", (const unsigned[]){17, 21, 29});        // Half-Life 2
+    check_struct_results("SteamController008", (const unsigned[]){12, 15, 20});   // Portal 2 (#71)
 }
 static const char *ugc_name_seen = "unset";
 static bool fake_ugc_details(Fake *self, uint64_t handle, uint32_t *app, const char **name, int32_t *size, uint64_t *owner) {
