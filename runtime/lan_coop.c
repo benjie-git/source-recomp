@@ -2121,34 +2121,43 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
             fprintf(stderr, "[lan] map metadata: %s\n", meta_err);
         rt_paths_invalidate();
         // Completion is only confirmed once the host acknowledges /v1/done.
-        HttpClient done;
-        char derr[160] = "";
-        if (http_open(host, port, "/v1/done", timeout, RT_LAN_REQUEST_TIMEOUT_MS,
-                      options->pairing_code, &done, derr, sizeof(derr)) < 0) {
-            set_err(err, errsize, "host did not confirm completion: %s", derr[0] ? derr : "connection failed");
+        result = rt_lan_client_confirm_done(host, port, options ? options->pairing_code : NULL,
+                                            timeout, err, errsize);
+    }
+    return result;
+}
+
+int rt_lan_client_confirm_done(const char *host, int port, const char *pairing_code,
+                               int timeout_ms, char *err, size_t errsize) {
+    if (err && errsize) err[0] = 0;
+    int timeout = timeout_ms > 0 ? timeout_ms : 5000;
+    HttpClient done;
+    char derr[160] = "";
+    if (http_open(host, port, "/v1/done", timeout, RT_LAN_REQUEST_TIMEOUT_MS,
+                  pairing_code, &done, derr, sizeof(derr)) < 0) {
+        set_err(err, errsize, "host did not confirm completion: %s", derr[0] ? derr : "connection failed");
+        return -1;
+    }
+    int result = 0;
+    if (done.status != 200) {
+        set_err(err, errsize, "host did not confirm completion: HTTP %d", done.status);
+        result = -1;
+    } else if (!done.has_length || done.content_length > 64) {
+        set_err(err, errsize, "host sent an invalid completion reply");
+        result = -1;
+    } else {
+        size_t want = (size_t)done.content_length, got = 0;
+        char ack[65];
+        while (got < want) {
+            ssize_t r = http_read_body(&done, ack + got, want - got);
+            if (r <= 0) { set_err(err, errsize, "host closed before confirming completion"); result = -1; break; }
+            got += (size_t)r;
+        }
+        if (result == 0 && (want != 5 || memcmp(ack, "done\n", 5))) {
+            set_err(err, errsize, "unexpected completion acknowledgement");
             result = -1;
-        } else {
-            if (done.status != 200) {
-                set_err(err, errsize, "host did not confirm completion: HTTP %d", done.status);
-                result = -1;
-            } else if (!done.has_length || done.content_length > 64) {
-                set_err(err, errsize, "host sent an invalid completion reply");
-                result = -1;
-            } else {
-                size_t want = (size_t)done.content_length, got = 0;
-                char ack[65];
-                while (got < want) {
-                    ssize_t r = http_read_body(&done, ack + got, want - got);
-                    if (r <= 0) { set_err(err, errsize, "host closed before confirming completion"); result = -1; break; }
-                    got += (size_t)r;
-                }
-                if (result == 0 && (want != 5 || memcmp(ack, "done\n", 5))) {
-                    set_err(err, errsize, "unexpected completion acknowledgement");
-                    result = -1;
-                }
-            }
-            http_close(&done);
         }
     }
+    http_close(&done);
     return result;
 }

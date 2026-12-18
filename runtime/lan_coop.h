@@ -141,6 +141,11 @@ int rt_lan_client_fetch_info(const char *host, int port, const rt_lan_limits *li
                              rt_lan_manifest *out, const rt_lan_client_options *options,
                              char *err, size_t errsize);
 
+// Confirm a zero-file/built-in session by requesting GET /v1/done with the
+// pairing code; the host starts the map when this succeeds. Returns 0 or -1.
+int rt_lan_client_confirm_done(const char *host, int port, const char *pairing_code,
+                               int timeout_ms, char *err, size_t errsize);
+
 // Compare manifest with files under root, download missing/changed files to a
 // temporary sibling, verify size+SHA-256 and rename into place. Returns 0 on
 // success, -1 on error and -2 when cancelled.
