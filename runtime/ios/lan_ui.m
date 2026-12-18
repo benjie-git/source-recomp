@@ -79,7 +79,11 @@ static NSString *pairing_digits(NSString *text) {
 static NSString *size_text(uint64_t bytes) {
     if (bytes >= 1024ull * 1024ull * 1024ull)
         return [NSString stringWithFormat:@"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0)];
-    return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ull * 1024ull)
+        return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ull)
+        return [NSString stringWithFormat:@"%.1f KB", (double)bytes / 1024.0];
+    return [NSString stringWithFormat:@"%llu B", (unsigned long long)bytes];
 }
 
 @interface P2LanEntry : NSObject
@@ -1016,10 +1020,10 @@ static NSString *size_text(uint64_t bytes) {
     self.pairingCode = [NSString stringWithUTF8String:codebuf];
     rt_lan_server *server = NULL;
     if (rc == 0) {
-        if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, RT_LAN_HTTP_PORT_DEFAULT, modRoot.UTF8String,
+        if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, RT_LAN_HTTP_PORT_DEFAULT, receivedRoot.UTF8String,
                                 &limits, err, sizeof(err)) < 0) {
             server = NULL;
-            if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, 0, modRoot.UTF8String,
+            if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, 0, receivedRoot.UTF8String,
                                     &limits, err, sizeof(err)) < 0)
                 server = NULL;
         }
@@ -1786,6 +1790,10 @@ static int host_udp_ready(const char *host, int port) {
             if (rc == 0) {
                 v.progressView.progress = 1;
                 v.statusLabel.text = builtinHost ? @"Joining…" : @"Download complete — joining…";
+                if (!builtinHost) {
+                    v.hostMapTabs.selectedSegmentIndex = 1;
+                    [v hostRefreshTapped:nil];
+                }
                 [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation
                       needDisconnect:needDisconnect needsOverlay:!builtinHost];
             } else {

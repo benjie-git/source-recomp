@@ -438,6 +438,7 @@ RT_CHECK(lan_library_received_overlay_scan) {
     assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
     const rt_lan_map *m = find_map(&lib, "maps/mp_coop_recv.bsp");
     assert(lib.count == 1 && m && m->source == RT_LAN_MAP_RECEIVED && m->co_op);
+    assert(m->size > 0);
     assert(!strcmp(m->title, "Received Map") && !strcmp(m->pack, "292066663"));
     assert(!strcmp(m->workshop_id, "292066663"));
 
@@ -447,8 +448,36 @@ RT_CHECK(lan_library_received_overlay_scan) {
     assert(rt_lan_library_build_manifest(&lib, m, 1, "iPad", "hosting", m->title,
                                          RT_LAN_UDP_PORT_DEFAULT, &limits, &manifest, err, sizeof(err)) == 0);
     assert(!strcmp(manifest.map_name, "mp_coop_recv") && manifest.file_count == 2);
+    assert(manifest.total_bytes > 0);
     assert(manifest_has(&manifest, "maps/mp_coop_recv.bsp"));
     assert(manifest_has(&manifest, "materials/recv/wall.vmt"));
+    // Round-trip the received map to a second client overlay, then scan it
+    // immediately (Refresh must see a just-downloaded map without a restart).
+    rt_lan_server *server = NULL;
+    char serr[256] = "";
+    assert(rt_lan_server_start(&server, "127.0.0.1", 0, received, &limits, serr, sizeof(serr)) == 0);
+    assert(rt_lan_server_set_pairing_code(server, "135790", serr, sizeof(serr)) == 0);
+    assert(rt_lan_server_set_manifest(server, &manifest, serr, sizeof(serr)) == 0);
+    char client_root[1024], client_mod[1200], client_received[1300];
+    snprintf(client_root, sizeof(client_root), "%s/client", root);
+    assert(!mkdir(client_root, 0755));
+    snprintf(client_mod, sizeof(client_mod), "%s/portal2", client_root);
+    assert(!mkdir(client_mod, 0755));
+    assert(rt_lan_overlay_root(client_mod, client_received, sizeof(client_received)) == 0);
+    rt_lan_client_options client_opt;
+    rt_lan_client_options_default(&client_opt);
+    snprintf(client_opt.pairing_code, sizeof(client_opt.pairing_code), "135790");
+    assert(rt_lan_client_sync("127.0.0.1", rt_lan_server_port(server), client_received, &manifest,
+                              &limits, &client_opt, serr, sizeof(serr)) == 0);
+    rt_lan_server_stop(server);
+    rt_lan_library client_lib;
+    rt_lan_scan_options client_scan = { .mod_root = client_mod, .workshop_root = NULL, .show_all = 0 };
+    assert(rt_lan_library_scan(&client_lib, &client_scan, serr, sizeof(serr)) == 0);
+    const rt_lan_map *downloaded = find_map(&client_lib, "maps/mp_coop_recv.bsp");
+    assert(client_lib.count == 1 && downloaded && downloaded->source == RT_LAN_MAP_RECEIVED);
+    assert(downloaded->size == m->size && downloaded->co_op);
+    assert(!strcmp(downloaded->title, "Received Map") && !strcmp(downloaded->pack, "292066663"));
+    rt_lan_library_free(&client_lib);
     rt_lan_manifest_free(&manifest);
     rt_lan_library_free(&lib);
 

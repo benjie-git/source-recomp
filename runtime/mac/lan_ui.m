@@ -69,7 +69,11 @@ static NSString *client_dll_missing_message(void) {
 static NSString *format_size(uint64_t bytes) {
     if (bytes >= 1024ull * 1024ull * 1024ull)
         return [NSString stringWithFormat:@"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0)];
-    return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ull * 1024ull)
+        return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ull)
+        return [NSString stringWithFormat:@"%.1f KB", (double)bytes / 1024.0];
+    return [NSString stringWithFormat:@"%llu B", (unsigned long long)bytes];
 }
 
 // Ask the running Steam client which installed folder belongs to each
@@ -436,6 +440,10 @@ static int host_udp_ready(const char *host, int port) {
     p.level = NSFloatingWindowLevel;
     p.minSize = NSMakeSize(520, 420);
     p.delegate = self;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applicationDidBecomeActive:)
+                                                 name:NSApplicationDidBecomeActiveNotification
+                                               object:nil];
     self.panel = p;
 
     NSView *content = p.contentView;
@@ -816,60 +824,52 @@ static BOOL is_workshop_pack_id(NSString *s) {
     self.modRoot = [self computeModRoot];
     NSString *modRoot = self.modRoot;
     BOOL builtinTab = self.mapTabs.selectedSegment == 0;
-    NSUInteger generation = ++self.refreshGeneration;
-    __weak P2MacLanManager *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        P2MacLanManager *strong = weakSelf;
-        if (!strong) return;
-        char workshop[1024] = "";
-        rt_lan_default_workshop_root(workshop, sizeof(workshop));
-        rt_lan_scan_options opt = {
-            .mod_root = modRoot.UTF8String,
-            .workshop_root = builtinTab ? NULL : (workshop[0] ? workshop : NULL),
-            .show_all = 0,
-            .include_builtin = builtinTab ? 1 : 0,
-            .builtin_only = builtinTab ? 1 : 0,
-        };
-        __block rt_lan_library next;
-        char err[256] = "";
-        int rc = rt_lan_library_scan(&next, &opt, err, sizeof(err));
-        NSString *errorText = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
-        [strong enqueueMain:^{
-            P2MacLanManager *v = weakSelf;
-            if (!v) { if (rc == 0) rt_lan_library_free(&next); return; }
-            if (v.refreshGeneration != generation) {
-                if (rc == 0) rt_lan_library_free(&next);
-                return;
-            }
-            if (rc < 0) {
-                [v showError:@"Map scan failed" message:errorText];
-                return;
-            }
-            rt_lan_library_free(&_library);
-            v.library = next;
-            ++v.titleRequestGeneration;
-            [v loadWorkshopTitles];
-            [v.checked removeAllObjects];
-            for (size_t i = 0; i < v.library.count; ++i)
-                [v.checked addObject:@(0)];   // all unchecked: pick only the level(s) to host
-            NSDictionary<NSString *, NSString *> *folderIds = steam_subscribed_folder_ids();
-            if (folderIds.count) {
-                for (size_t i = 0; i < v.library.count; ++i) {
-                    rt_lan_map *m = &v.library.maps[i];
-                    if (m->workshop_id[0]) continue;
-                    NSString *key = [NSString stringWithUTF8String:m->pack];
-                    NSString *fid = folderIds[key];
-                    if (fid.length)
-                        snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", fid.UTF8String);
-                }
-            }
-            [v.table reloadData];
-            [v updateSummary];
-            [v fetchWorkshopTitles];
-        }];
-    });
+    ++self.refreshGeneration;
+    char workshop[1024] = "";
+    if (!builtinTab) rt_lan_default_workshop_root(workshop, sizeof(workshop));
+    rt_lan_scan_options opt = {
+        .mod_root = modRoot.UTF8String,
+        .workshop_root = builtinTab ? NULL : (workshop[0] ? workshop : NULL),
+        .show_all = 0,
+        .include_builtin = builtinTab ? 1 : 0,
+        .builtin_only = builtinTab ? 1 : 0,
+        .include_default_workshop_roots = builtinTab ? 0 : 1,
+    };
+    rt_lan_library next;
+    char err[256] = "";
+    int rc = rt_lan_library_scan(&next, &opt, err, sizeof(err));
+    if (rc < 0) {
+        [self showError:@"Map scan failed"
+                 message:[NSString stringWithUTF8String:err]];
+        return;
+    }
+    rt_lan_library_free(&_library);
+    self.library = next;
+    ++self.titleRequestGeneration;
+    [self loadWorkshopTitles];
+    [self.checked removeAllObjects];
+    for (size_t i = 0; i < self.library.count; ++i)
+        [self.checked addObject:@(0)];   // all unchecked: pick only the level(s) to host
+    NSDictionary<NSString *, NSString *> *folderIds = steam_subscribed_folder_ids();
+    if (folderIds.count) {
+        for (size_t i = 0; i < self.library.count; ++i) {
+            rt_lan_map *m = &self.library.maps[i];
+            if (m->workshop_id[0]) continue;
+            NSString *key = [NSString stringWithUTF8String:m->pack];
+            NSString *fid = folderIds[key];
+            if (fid.length)
+                snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", fid.UTF8String);
+        }
+    }
+    [self.table reloadData];
+    [self updateSummary];
+    if (!self.hosting) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Refreshed: %zu maps. Workshop folder: %@",
+            self.library.count,
+            !builtinTab && workshop[0] ? [NSString stringWithUTF8String:workshop] : @"(not scanned for built-in tab)"];
+    }
+    [self fetchWorkshopTitles];
 }
-
 - (void)updateSummary {
     size_t selected = 0;
     uint64_t bytes = 0;
@@ -949,9 +949,9 @@ static void set_host_error(NSString *title, NSString *message) {
     [self buildPanelIfNeeded];
     self.showButtonCheckbox.state = mac_lan_button_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
     [self updateClientDllWarning];
-    NSString *want = [self computeModRoot];
-    if (!self.modRoot || ![self.modRoot isEqualToString:want] || self.checked.count != self.library.count)
-        [self refreshLibrary];
+    // Always rescan when the panel opens: a map received while the game was
+    // running must be picked up without restarting the app.
+    [self refreshLibrary];
     // Clear hosts from a previous session when reopening the LAN window.
     [self stopBrowsing];
     [self.joinEntries removeAllObjects];
@@ -972,6 +972,27 @@ static void set_host_error(NSString *title, NSString *message) {
 - (void)refreshClicked:(id)sender {
     (void)sender;
     [self refreshLibrary];
+}
+
+- (NSString *)selectionKeyForMap:(const rt_lan_map *)m {
+    return [NSString stringWithFormat:@"%s|%s|%d", m->rel_path, m->pack, (int)m->source];
+}
+
+- (void)refreshForActivation {
+    if (!self.panel.isVisible || self.hosting || self.preparingHost) return;
+    if (self.tabs.selectedTabViewItem != self.hostTab) return;
+    NSMutableSet<NSString *> *checked = [NSMutableSet set];
+    for (size_t i = 0; i < self.library.count && i < self.checked.count; ++i)
+        if (self.checked[i].boolValue)
+            [checked addObject:[self selectionKeyForMap:&self.library.maps[i]]];
+    [self refreshLibrary];
+    if (!checked.count) return;
+    for (size_t i = 0; i < self.library.count && i < self.checked.count; ++i) {
+        if ([checked containsObject:[self selectionKeyForMap:&self.library.maps[i]]])
+            self.checked[i] = @(1);
+    }
+    [self.table reloadData];
+    [self updateSummary];
 }
 - (void)importClicked:(id)sender {
     (void)sender;
@@ -1144,10 +1165,10 @@ static void set_host_error(NSString *title, NSString *message) {
         }
         if (rc == 0) {
             rt_lan_generate_pairing_code(codebuf, sizeof(codebuf));
-            if (rt_lan_server_start(&server, ip, RT_LAN_HTTP_PORT_DEFAULT, modRoot.UTF8String,
+            if (rt_lan_server_start(&server, ip, RT_LAN_HTTP_PORT_DEFAULT, receivedRoot.UTF8String,
                                     &limits, err, sizeof(err)) < 0) {
                 server = NULL;
-                if (rt_lan_server_start(&server, ip, 0, modRoot.UTF8String,
+                if (rt_lan_server_start(&server, ip, 0, receivedRoot.UTF8String,
                                         &limits, err, sizeof(err)) < 0)
                     server = NULL;
             }
@@ -1431,6 +1452,15 @@ static void set_host_error(NSString *title, NSString *message) {
     if (self.hosting) [self stopHosting];
     [self stopBrowsing];
     [self focusGameWindow];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (notification.object == self.panel) [self refreshForActivation];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    [self refreshForActivation];
 }
 - (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)tabViewItem {
     (void)tabView;
@@ -2029,6 +2059,10 @@ static int join_cancel_cb(void *ctx) {
             if (rc == 0) {
                 v.joinProgress.doubleValue = 1;
                 v.joinStatusLabel.stringValue = @"Download complete — joining…";
+                if (!builtinHost && v.mapTabs) {
+                    v.mapTabs.selectedSegment = 1;
+                    [v refreshLibrary];
+                }
                 [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation
                       needDisconnect:needDisconnect needsOverlay:!builtinHost];
             } else {

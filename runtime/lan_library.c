@@ -182,6 +182,9 @@ static int path_exists_dir(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static void scan_steam_workshop_roots(rt_lan_library *lib, const char *preferred, int show_all,
+                                      char *err, size_t errsize, int *failed);
+
 static void read_pack_sidecar(const char *mod_root, const char *map_name, char *pack, size_t pack_size) {
     snprintf(pack, pack_size, "local");
     char path[PATH_MAX];
@@ -596,7 +599,9 @@ int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
             snprintf(workshop_cache, sizeof(workshop_cache), "%s/maps/workshop", lib->mod_root);
             scan_nested_maps(lib, workshop_cache, "maps", options->show_all, err, errsize, &failed);
         }
-        if (!failed && lib->workshop_root[0])
+        if (!failed && options->include_default_workshop_roots)
+            scan_steam_workshop_roots(lib, options->workshop_root, options->show_all, err, errsize, &failed);
+        else if (!failed && lib->workshop_root[0])
             scan_steam_workshop(lib, lib->workshop_root, options->show_all, err, errsize, &failed);
         if (!failed) {
             // Older Portal 2 Workshop installs keep downloaded maps next to the
@@ -1322,6 +1327,41 @@ static int consider_workshop_candidate(char chosen[PATH_MAX], const char *candid
     int has_items = dir_has_subdir(candidate);
     if (!chosen[0] || has_items) snprintf(chosen, PATH_MAX, "%s", candidate);
     return has_items ? 2 : 1;   // 2: found items, can stop looking
+}
+
+static void workshop_roots_add(char roots[][PATH_MAX], size_t *count, size_t max, const char *path) {
+    if (!path || !*path || *count >= max || !path_exists_dir(path)) return;
+    char real[PATH_MAX];
+    if (!realpath(path, real)) return;
+    for (size_t i = 0; i < *count; ++i)
+        if (!strcmp(roots[i], real)) return;
+    snprintf(roots[(*count)++], PATH_MAX, "%s", real);
+}
+
+static void scan_steam_workshop_roots(rt_lan_library *lib, const char *preferred, int show_all,
+                                      char *err, size_t errsize, int *failed) {
+    char roots[8][PATH_MAX];
+    size_t count = 0;
+    char candidate[PATH_MAX];
+    workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), preferred);
+    if (workshop_from_steamapps_path(rt_linux_root(), candidate, sizeof(candidate)))
+        workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+    if (workshop_from_steamapps_path(rt_game_root(), candidate, sizeof(candidate)))
+        workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        const char *forms[] = {
+            "%s/Library/Application Support/Steam/steamapps/workshop/content/620",
+            "%s/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/workshop/content/620",
+            "%s/.steam/steam/steamapps/workshop/content/620",
+        };
+        for (size_t i = 0; i < sizeof(forms) / sizeof(*forms); ++i) {
+            if (snprintf(candidate, sizeof(candidate), forms[i], home) < (int)sizeof(candidate))
+                workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+        }
+    }
+    for (size_t i = 0; i < count && !*failed; ++i)
+        scan_steam_workshop(lib, roots[i], show_all, err, errsize, failed);
 }
 
 int rt_lan_default_workshop_root(char *out, size_t size) {

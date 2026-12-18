@@ -109,33 +109,36 @@ static void cleanup(void) {
 RT_CHECK(posix_lan_overlay_only_during_session) {
     setup();
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/maps", game); assert(!mkdir(path, 0755));
-    put(game, "maps/mp_coop_lan.bsp", "game-map");
-    put(game, "maps/base.bsp", "base");
-    snprintf(path, sizeof(path), "%s/maps", user); assert(!mkdir(path, 0755) || errno == EEXIST);
-    put(user, "maps/other.bsp", "user");
+    // Game-root paths include the mod folder ("portal2/..."), just like the
+    // real depot; the LAN overlay itself mirrors the mod root.
+    snprintf(path, sizeof(path), "%s/portal2", game); assert(!mkdir(path, 0755));
+    snprintf(path, sizeof(path), "%s/portal2/maps", game); assert(!mkdir(path, 0755));
+    put(game, "portal2/maps/mp_coop_lan.bsp", "game-map");
+    put(game, "portal2/maps/base.bsp", "base");
+    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/maps", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "portal2/maps/other.bsp", "user");
     char received[PATH_MAX];
     snprintf(received, sizeof(received), "%s/portal2/lan_coop/received", user);
-    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
     snprintf(path, sizeof(path), "%s/portal2/lan_coop", user); assert(!mkdir(path, 0755) || errno == EEXIST);
     assert(!mkdir(received, 0755));
     snprintf(path, sizeof(path), "%s/maps", received); assert(!mkdir(path, 0755));
     put(received, "maps/mp_coop_lan.bsp", "received-map");
     put(received, "maps/extra.bsp", "extra");
-    char gp[PATH_MAX]; snprintf(gp, sizeof(gp), "%s", game_path("maps/mp_coop_lan.bsp"));
+    char gp[PATH_MAX]; snprintf(gp, sizeof(gp), "%s", game_path("portal2/maps/mp_coop_lan.bsp"));
     char buf[64];
     assert(!rt_paths_lan_overlay_active());
     const char *resolved = rt_read_path(gp);
     assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
     char names[256];
-    listing("maps", 0, names, sizeof(names));
+    listing("portal2/maps", 0, names, sizeof(names));
     assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
     // The overlay cannot point outside the user data root.
     assert(rt_paths_lan_overlay_activate(game) < 0);
     assert(rt_paths_lan_overlay_activate(received) == 0 && rt_paths_lan_overlay_active());
     resolved = rt_read_path(gp);
     assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "received-map"));
-    listing("maps", 0, names, sizeof(names));
+    listing("portal2/maps", 0, names, sizeof(names));
     assert(!strcmp(names, "base.bsp,extra.bsp,mp_coop_lan.bsp,other.bsp"));
     // Leaving for the game UI (disconnect) turns the LAN overlay off again.
     rt_paths_lan_overlay_poll(1, 1000);
@@ -146,7 +149,7 @@ RT_CHECK(posix_lan_overlay_only_during_session) {
     assert(!rt_paths_lan_overlay_active());
     resolved = rt_read_path(gp);
     assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
-    listing("maps", 0, names, sizeof(names));
+    listing("portal2/maps", 0, names, sizeof(names));
     assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
     // A session that never reaches the game is dropped after the pending timeout.
     assert(rt_paths_lan_overlay_activate(received) == 0);
