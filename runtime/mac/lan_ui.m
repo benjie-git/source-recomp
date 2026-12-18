@@ -1232,6 +1232,9 @@ static void set_host_error(NSString *title, NSString *message) {
                 @"map": [mapName dataUsingEncoding:NSUTF8StringEncoding],
                 @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
                 @"ip": [v.localIP dataUsingEncoding:NSUTF8StringEncoding],
+                @"size": [[NSString stringWithFormat:@"%llu", (unsigned long long)v.manifest.total_bytes] dataUsingEncoding:NSUTF8StringEncoding],
+                @"files": [[NSString stringWithFormat:@"%zu", v.manifest.file_count] dataUsingEncoding:NSUTF8StringEncoding],
+                @"builtin": [v.manifest.map_builtin ? @"1" : @"0" dataUsingEncoding:NSUTF8StringEncoding],
             };
             NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
             if (txtData) [service setTXTRecordData:txtData];
@@ -1290,6 +1293,8 @@ static void set_host_error(NSString *title, NSString *message) {
     ok &= [self queueConsoleCommand:"map" arg:map_arg];
     if (ok) {
         self.hostedMapStarted = YES;
+        self.joinPairingField.stringValue = @"";
+        [self updateJoinDetail];
         NSString *display = self.pendingMapDisplay.length ? self.pendingMapDisplay : self.pendingMapName;
         [self endHostingAfterMapStartWithDisplay:display];
     } else {
@@ -1624,6 +1629,8 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *map = txt_value(txt, @"map");
     NSString *udp = txt_value(txt, @"udp");
     NSString *builtin = txt_value(txt, @"builtin");
+    NSString *size = txt_value(txt, @"size");
+    NSString *files = txt_value(txt, @"files");
     BOOL isBuiltin = (builtin.length && [builtin hasPrefix:@"1"]) ||
                      (!builtin.length && sender.port == RT_LAN_UDP_PORT_DEFAULT);
     const rt_game_profile *profile = rt_game_profile_current();
@@ -1649,6 +1656,8 @@ static void set_host_error(NSString *title, NSString *message) {
     entry.mapName = map.length ? map : entry.mapName;
     entry.state = state.length ? state : @"hosting";
     entry.udpPort = udp.length ? udp.intValue : RT_LAN_UDP_PORT_DEFAULT;
+    if (size.length) entry.totalBytes = strtoull(size.UTF8String, NULL, 10);
+    if (files.length) entry.fileCount = (size_t)strtoull(files.UTF8String, NULL, 10);
     entry.remoteGame = game;
     entry.remoteMod = mod;
     entry.builtinHost = isBuiltin;
@@ -1696,11 +1705,15 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *state = txt_value(txt, @"state");
     NSString *udp = txt_value(txt, @"udp");
     NSString *builtin = txt_value(txt, @"builtin");
+    NSString *size = txt_value(txt, @"size");
+    NSString *files = txt_value(txt, @"files");
     BOOL isBuiltin = (builtin.length && [builtin hasPrefix:@"1"]) ||
                      (!builtin.length && sender.port == RT_LAN_UDP_PORT_DEFAULT);
     if (map.length) entry.mapName = map;
     if (state.length) entry.state = state;
     if (udp.length) entry.udpPort = udp.intValue;
+    if (size.length) entry.totalBytes = strtoull(size.UTF8String, NULL, 10);
+    if (files.length) entry.fileCount = (size_t)strtoull(files.UTF8String, NULL, 10);
     NSString *address = [self bestAddressForService:sender];
     BOOL addressChanged = address.length && ![entry.address isEqualToString:address];
     if (address.length) entry.address = address;
@@ -1745,6 +1758,7 @@ static void set_host_error(NSString *title, NSString *message) {
                                           expectMod.UTF8String, &info, &opt, err, sizeof(err));
         uint64_t total = info.total_bytes;
         size_t files = info.file_count;
+        int mapBuiltin = info.map_builtin;
         NSString *map = info.map[0] ? [NSString stringWithUTF8String:info.map] : nil;
         NSString *state = info.state[0] ? [NSString stringWithUTF8String:info.state] : nil;
         NSString *remoteError = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
@@ -1760,8 +1774,11 @@ static void set_host_error(NSString *title, NSString *message) {
             entry.infoValid = (rc == 0 || needsCode);
             if (map.length) entry.mapName = map;
             if (state.length) entry.state = state;
-            entry.totalBytes = total;
-            entry.fileCount = files;
+            if (rc == 0) {
+                entry.totalBytes = total;
+                entry.fileCount = files;
+                if (mapBuiltin) entry.builtinHost = YES;
+            }
             if (needsCode) {
                 entry.error = nil;
                 entry.infoAttempts = 0;
@@ -2117,6 +2134,8 @@ static int join_cancel_cb(void *ctx) {
             return;
         }
     }
+    self.joinPairingField.stringValue = @"";
+    [self updateJoinDetail];
     [self hidePanel];
 }
 
@@ -2138,7 +2157,16 @@ static int join_cancel_cb(void *ctx) {
         else if ([ident isEqualToString:@"state"]) t.stringValue = e.state.length ? e.state : @"hosting";
         else if ([ident isEqualToString:@"size"]) t.stringValue = e.infoLoaded ? (e.infoValid ? format_size(e.totalBytes) : @"—") : @"…";
         else if ([ident isEqualToString:@"address"]) t.stringValue = [NSString stringWithFormat:@"%@:%d", e.address, e.port];
-        return t;
+        NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSZeroRect];
+        t.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell addSubview:t];
+        cell.textField = t;
+        [NSLayoutConstraint activateConstraints:@[
+            [t.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+            [t.trailingAnchor constraintLessThanOrEqualToAnchor:cell.trailingAnchor constant:-4],
+            [t.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        ]];
+        return cell;
     }
     if (row < 0 || (NSUInteger)row >= self.library.count) return nil;
     const rt_lan_map *m = &self.library.maps[row];

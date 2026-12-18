@@ -536,9 +536,11 @@ static NSString *size_text(uint64_t bytes) {
     CGSize bs = self.overlayButton.intrinsicContentSize;
     CGFloat w = bs.width + 8, h = 32;
     self.overlayButton.frame = CGRectMake(s.width - w - 12, 10, w, h);
-    CGFloat available = s.height - 300.0;
-    CGFloat listHeight = MIN(s.height * 0.38, available);
-    listHeight = MAX(140.0, MIN(listHeight, 400.0));
+    // Keep the map list compact enough that the Host button and status stay
+    // on screen below the header/tabs without scrolling the panel.
+    CGFloat available = s.height - 340.0;
+    CGFloat listHeight = MIN(s.height * 0.24, available);
+    listHeight = MAX(140.0, MIN(listHeight, 220.0));
     if (fabs(self.hostListHeight.constant - listHeight) > 0.5) {
         self.hostListHeight.constant = listHeight;
     }
@@ -1073,6 +1075,9 @@ static NSString *size_text(uint64_t bytes) {
         @"map": [mapDisplay dataUsingEncoding:NSUTF8StringEncoding],
         @"udp": [[NSString stringWithFormat:@"%d", RT_LAN_UDP_PORT_DEFAULT] dataUsingEncoding:NSUTF8StringEncoding],
         @"ip": [self.hostLocalIP dataUsingEncoding:NSUTF8StringEncoding],
+        @"size": [[NSString stringWithFormat:@"%llu", (unsigned long long)self.manifest.total_bytes] dataUsingEncoding:NSUTF8StringEncoding],
+        @"files": [[NSString stringWithFormat:@"%zu", self.manifest.file_count] dataUsingEncoding:NSUTF8StringEncoding],
+        @"builtin": [self.manifest.map_builtin ? @"1" : @"0" dataUsingEncoding:NSUTF8StringEncoding],
     };
     NSData *txtData = [NSNetService dataFromTXTRecordDictionary:txt];
     if (txtData) [service setTXTRecordData:txtData];
@@ -1122,6 +1127,8 @@ static NSString *size_text(uint64_t bytes) {
         self.hostStatusLabel.text = @"Could not queue host console commands (queue full).";
         return;
     }
+    self.pairingField.text = @"";
+    [self updateDetail];
     NSString *display = self.pendingMapDisplay.length ? self.pendingMapDisplay : self.pendingMapName;
     [self endHostingAfterMapStartWithDisplay:display];
 }
@@ -1357,6 +1364,8 @@ static int address_score(uint32_t ip) {
     NSString *map = txt_value(txt, @"map");
     NSString *udp = txt_value(txt, @"udp");
     NSString *builtin = txt_value(txt, @"builtin");
+    NSString *size = txt_value(txt, @"size");
+    NSString *files = txt_value(txt, @"files");
     BOOL isBuiltin = builtin.length && [builtin hasPrefix:@"1"];
     const rt_game_profile *profile = rt_ios_current_game()->profile;
     NSString *myGame = [NSString stringWithUTF8String:profile->name];
@@ -1381,6 +1390,8 @@ static int address_score(uint32_t ip) {
     entry.mapName = map.length ? map : entry.mapName;
     entry.state = state.length ? state : @"hosting";
     entry.udpPort = udp.length ? udp.intValue : RT_LAN_UDP_PORT_DEFAULT;
+    if (size.length) entry.totalBytes = strtoull(size.UTF8String, NULL, 10);
+    if (files.length) entry.fileCount = (size_t)strtoull(files.UTF8String, NULL, 10);
     entry.remoteGame = game;
     entry.remoteMod = mod;
     entry.builtinHost = isBuiltin;
@@ -1433,6 +1444,7 @@ static int address_score(uint32_t ip) {
                                           &info, &opt, err, sizeof(err));
         uint64_t total = info.total_bytes;
         size_t files = info.file_count;
+        int mapBuiltin = info.map_builtin;
         NSString *map = info.map[0] ? [NSString stringWithUTF8String:info.map] : nil;
         NSString *state = info.state[0] ? [NSString stringWithUTF8String:info.state] : nil;
         NSString *remoteError = rc < 0 ? [NSString stringWithUTF8String:err] : nil;
@@ -1449,8 +1461,11 @@ static int address_score(uint32_t ip) {
             entry.infoValid = (rc == 0 || needsCode);
             if (map.length) entry.mapName = map;
             if (state.length) entry.state = state;
-            entry.totalBytes = total;
-            entry.fileCount = files;
+            if (rc == 0) {
+                entry.totalBytes = total;
+                entry.fileCount = files;
+                if (mapBuiltin) entry.builtinHost = YES;
+            }
             if (needsCode) entry.error = nil;
             else if (rc < 0) entry.error = remoteError.length ? remoteError : @"Host did not answer";
             else entry.error = nil;
@@ -1858,6 +1873,8 @@ static int host_udp_ready(const char *host, int port) {
             return;
         }
     }
+    self.pairingField.text = @"";
+    [self updateDetail];
     [self hidePanel];
 }
 
