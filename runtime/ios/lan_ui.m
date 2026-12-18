@@ -131,6 +131,7 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, strong) UISegmentedControl *hostMapTabs;
 @property (nonatomic, strong) UIScrollView *hostListScroll;
 @property (nonatomic, strong) UIStackView *hostEntriesStack;
+@property (nonatomic, strong) NSLayoutConstraint *hostListHeight;
 @property (nonatomic, strong) UILabel *hostSummaryLabel;
 @property (nonatomic, strong) UIStackView *hostTopRow;
 @property (nonatomic, strong) UIView *hostCodeContainer;
@@ -475,8 +476,9 @@ static NSString *size_text(uint64_t bytes) {
         [self.hostEntriesStack.topAnchor constraintEqualToAnchor:self.hostListScroll.topAnchor constant:4],
         [self.hostEntriesStack.bottomAnchor constraintEqualToAnchor:self.hostListScroll.bottomAnchor constant:-4],
         [self.hostEntriesStack.widthAnchor constraintEqualToAnchor:self.hostListScroll.widthAnchor constant:-8],
-        [self.hostListScroll.heightAnchor constraintEqualToConstant:210],
     ]];
+    self.hostListHeight = [self.hostListScroll.heightAnchor constraintEqualToConstant:140];
+    self.hostListHeight.active = YES;
     [host addArrangedSubview:self.hostListScroll];
     [self.hostListScroll.widthAnchor constraintEqualToAnchor:host.widthAnchor].active = YES;
 
@@ -534,6 +536,12 @@ static NSString *size_text(uint64_t bytes) {
     CGSize bs = self.overlayButton.intrinsicContentSize;
     CGFloat w = bs.width + 8, h = 32;
     self.overlayButton.frame = CGRectMake(s.width - w - 12, 10, w, h);
+    CGFloat available = s.height - 300.0;
+    CGFloat listHeight = MIN(s.height * 0.38, available);
+    listHeight = MAX(140.0, MIN(listHeight, 400.0));
+    if (fabs(self.hostListHeight.constant - listHeight) > 0.5) {
+        self.hostListHeight.constant = listHeight;
+    }
 }
 
 - (void)dismissKeyboard:(id)sender {
@@ -1008,6 +1016,7 @@ static NSString *size_text(uint64_t bytes) {
     }
     char ip[64] = "0.0.0.0";
     if (rt_lan_local_ip(ip, sizeof(ip)) < 0 || !strcmp(ip, "0.0.0.0")) {
+        rt_guest_resume(saved);
         rt_lan_manifest_free(&manifest);
         free(selected);
         self.hostStatusLabel.text = @"Cannot host: no LAN IPv4 address found.";

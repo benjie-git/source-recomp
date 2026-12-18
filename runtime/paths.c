@@ -211,37 +211,9 @@ const char *rt_linux_root(void) { return linux_root; }
 // démarrage. Le vrai fichier vient du dépôt Steam 624 et est copié dans la
 // surcouche utilisateur à la compilation (tools/client_dll.py), pas dans la
 // copie du jeu qui peut être une installation Steam partagée.
-static int client_dll_is_placeholder(const char *path) {
-    static const char stub[] = "source-recomp client.dll crc placeholder\n";
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return 0;
-    struct stat info;
-    int match = !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size == (off_t)(sizeof(stub) - 1);
-    if (match) {
-        char buf[sizeof(stub)];
-        size_t got = 0;
-        while (got < sizeof(stub) - 1) {
-            ssize_t r = read(fd, buf + got, sizeof(stub) - 1 - got);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        match = got == sizeof(stub) - 1 && !memcmp(buf, stub, sizeof(stub) - 1);
-    }
-    close(fd);
-    return match;
-}
 static int client_dll_is_real(const char *path) {
     struct stat info;
-    return !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && !client_dll_is_placeholder(path);
-}
-static void remove_client_dll_stub(void) {
-    static const char *const relatives[] = {"portal2/bin/client.dll", "bin/client.dll"};
-    for (size_t i = 0; i < sizeof(relatives) / sizeof(*relatives); ++i) {
-        char path[PATH_MAX];
-        int n = snprintf(path, sizeof(path), "%s/%s", user_root, relatives[i]);
-        if (n <= 0 || n >= (int)sizeof(path)) continue;
-        if (client_dll_is_placeholder(path)) unlink(path);
-    }
+    return !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0;
 }
 // Portal 2 only: the LAN panel needs to know whether the real Windows
 // client.dll is available (user overlay or game copy). Other games do not
@@ -267,7 +239,6 @@ int rt_paths_init(const char *game,const char *linux,const char *user) {
     pthread_mutex_lock(&lan_overlay_lock);
     lan_overlay_active=0; lan_overlay_root[0]=0; lan_overlay_mod[0]=0; lan_overlay_seen_game=0; lan_overlay_started_ms=0;
     pthread_mutex_unlock(&lan_overlay_lock);
-    remove_client_dll_stub();
     const char *roots[3]={game_root,linux_root,user_root};
     for(int i=0;i<3;++i)insensitive[i]=pathconf(roots[i],_PC_CASE_SENSITIVE)==0;
 #if TARGET_OS_IPHONE

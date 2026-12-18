@@ -8,6 +8,7 @@
 // SHIMS: getpeername getsockopt shutdown inet_ntop inet_pton inet_ntoa
 // SHIMS: getaddrinfo freeaddrinfo getifaddrs freeifaddrs
 #include "posix.h"
+#include "lan_coop.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -232,23 +233,6 @@ static int read_socket_option(CPU *c, int fd, int level, int name, uint32_t valu
     return 0;
 }
 
-// Score an IPv4 address that belongs to a local UP interface, with the same
-// preference as the LAN UI (private > link-local, en* > other interfaces).
-// Source resolves its own hostname to pick net_local_adr; choosing a private
-// interface avoids sv_lan rejecting LAN clients when macOS mDNS also returns
-// a 169.254 link-local address.
-static int ipv4_interface_score(const char *ifname, uint32_t addr) {
-    if (!addr || (addr >> 24) == 127 || (addr >> 24) == 0) return -1; // loopback / unspecified
-    int score;
-    if ((addr >> 16) == 0xa9fe) score = 0;                          // 169.254 link-local
-    else if ((addr >> 24) == 10 || (addr >> 16) == 0xc0a8 ||
-             (addr >> 20) == 0xac1) score = 10;                    // private LAN
-    else score = 3;
-    if (!strncmp(ifname, "en", 2)) score += 2;
-    if (!strcmp(ifname, "en0")) score += 1;
-    return score;
-}
-
 static int local_address_score(const struct in_addr *address) {
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list)) return -1;
@@ -258,7 +242,7 @@ static int local_address_score(const struct in_addr *address) {
         if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
         struct sockaddr_in *sin = (struct sockaddr_in *)i->ifa_addr;
         if (memcmp(&sin->sin_addr, address, 4)) continue;
-        int score = ipv4_interface_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
+        int score = rt_lan_ipv4_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
         if (score > best) best = score;
     }
     freeifaddrs(list);
@@ -273,7 +257,7 @@ static int best_local_address(struct in_addr *out) {
         if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
         if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
         struct sockaddr_in *sin = (struct sockaddr_in *)i->ifa_addr;
-        int score = ipv4_interface_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
+        int score = rt_lan_ipv4_score(i->ifa_name, ntohl(sin->sin_addr.s_addr));
         if (score > best) {
             best = score;
             *out = sin->sin_addr;

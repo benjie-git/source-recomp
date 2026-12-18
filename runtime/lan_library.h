@@ -90,3 +90,5 @@ int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *des
 
 // Standard macOS Workshop path (best effort); returns 1 if it exists.
 int rt_lan_default_workshop_root(char *out, size_t size);
+// 1 when s looks like a Steam Workshop publishedfileid (5-13 ASCII digits).
+int rt_lan_workshop_id_plausible(const char *s);

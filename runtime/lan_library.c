@@ -1,11 +1,17 @@
 #include "lan_library.h"
 #include "game_profile.h"
 #include "posix.h"
+#include <TargetConditionals.h>
 #include <dirent.h>
+#if !TARGET_OS_IPHONE
+#include <dlfcn.h>
+#include "steam.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +23,11 @@
 #ifndef PATH_MAX
 #define PATH_MAX 1024
 #endif
+
+static const char *const k_asset_dirs[] = {
+    "materials", "models", "sound", "particles", "scripts", "resource"
+};
+#define K_ASSET_DIR_COUNT (sizeof(k_asset_dirs) / sizeof(*k_asset_dirs))
 
 extern const char *rt_linux_root(void);   // paths.c
 extern const char *rt_game_root(void);
@@ -71,33 +82,6 @@ static char *bsp_read_entities(const char *path, size_t *length_out) {
     return lump;
 }
 
-// Portal 2 marks co-op maps with info_coop_spawn entities; Workshop authors
-// often upload co-op maps whose .bsp filename does not start with mp_coop_.
-static int bsp_has_class(const char *path, const char *wanted) {
-    size_t length = 0;
-    char *lump = bsp_read_entities(path, &length);
-    if (!lump) return 0;
-    const char *end = lump + length;
-    size_t want_len = strlen(wanted);
-    int found = 0, check_next_value = 0;
-    for (const char *p = lump; p < end && !found; ) {
-        if (*p == 0 || *p == '{' || *p == '}' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { ++p; continue; }
-        if (*p != '"') { ++p; continue; }
-        const char *start = ++p;
-        while (p < end && *p != '"' && *p != 0) ++p;
-        const char *finish = p;
-        if (p < end && *p == '"') ++p;
-        if (check_next_value) {
-            if ((size_t)(finish - start) == want_len && !strncasecmp(start, wanted, want_len)) found = 1;
-            check_next_value = 0;
-        } else if ((size_t)(finish - start) == 9 && !strncasecmp(start, "classname", 9)) {
-            check_next_value = 1;
-        }
-    }
-    free(lump);
-    return found;
-}
-
 static void sanitize_title(const char *src, size_t len, char *out, size_t out_size) {
     size_t used = 0;
     int space = 0;
@@ -114,43 +98,64 @@ static void sanitize_title(const char *src, size_t len, char *out, size_t out_si
     out[used] = 0;
 }
 
-// Many Workshop BSPs are named after their numeric Workshop id; their title is
-// not stored next to the file, but authors often leave it in worldspawn.message.
-static void bsp_world_title(const char *path, char *out, size_t out_size) {
-    out[0] = 0;
+// Single-pass BSP entity lump inspection: checks for `info_coop_spawn` (when
+// is_coop != NULL) and extracts worldspawn's message/chaptertitle (when
+// title != NULL && title_size > 0).
+static void bsp_inspect(const char *path, int *is_coop, char *title, size_t title_size) {
+    if (is_coop) *is_coop = 0;
+    if (title && title_size) title[0] = 0;
+    if (!is_coop && (!title || !title_size)) return;
     size_t length = 0;
     char *lump = bsp_read_entities(path, &length);
     if (!lump) return;
     const char *p = lump, *end = lump + length;
-    while (p < end && *p != '{') ++p;
-    if (p < end) ++p;
-    char last_key[64] = "", last_text[512] = "";
-    char title[512] = "";
-    int have_value = 0;
-    // Only inspect the first entity (worldspawn).
-    while (p < end && *p != '}') {
-        if (*p == 0 || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { ++p; continue; }
+    int entity_index = -1;
+    int in_entity = 0;
+    int have_key = 0;
+    char key[64] = "";
+    char found_title[512] = "";
+    int found_coop = 0;
+    while (p < end) {
+        if (*p == '{') {
+            ++entity_index;
+            in_entity = 1;
+            have_key = 0;
+            ++p;
+            continue;
+        }
+        if (*p == '}') {
+            in_entity = 0;
+            have_key = 0;
+            ++p;
+            if (!is_coop || found_coop) break;
+            continue;
+        }
         if (*p != '"') { ++p; continue; }
         const char *start = ++p;
         while (p < end && *p != '"' && *p != 0) ++p;
         const char *finish = p;
         if (p < end && *p == '"') ++p;
-        if (!have_value) {
-            size_t klen = (size_t)(finish - start);
-            if (klen >= sizeof(last_key)) klen = sizeof(last_key) - 1;
-            memcpy(last_key, start, klen); last_key[klen] = 0;
-            have_value = 1;
+        if (!in_entity) continue;
+        size_t tlen = (size_t)(finish - start);
+        if (!have_key) {
+            size_t klen = tlen < sizeof(key) - 1 ? tlen : sizeof(key) - 1;
+            memcpy(key, start, klen);
+            key[klen] = 0;
+            have_key = 1;
         } else {
-            size_t vlen = (size_t)(finish - start);
-            if (vlen >= sizeof(last_text)) vlen = sizeof(last_text) - 1;
-            memcpy(last_text, start, vlen); last_text[vlen] = 0;
-            if ((!strcasecmp(last_key, "message") || !strcasecmp(last_key, "chaptertitle")) && !title[0]) {
-                sanitize_title(last_text, vlen, title, sizeof(title));
+            if (is_coop && !found_coop && !strcasecmp(key, "classname") &&
+                tlen == 15 && !strncasecmp(start, "info_coop_spawn", 15)) {
+                found_coop = 1;
             }
-            have_value = 0;
+            if (title && title_size && entity_index == 0 && !found_title[0] &&
+                (!strcasecmp(key, "message") || !strcasecmp(key, "chaptertitle"))) {
+                sanitize_title(start, tlen, found_title, sizeof(found_title));
+            }
+            have_key = 0;
         }
     }
-    if (title[0]) snprintf(out, out_size, "%s", title);
+    if (is_coop) *is_coop = found_coop;
+    if (title && title_size && found_title[0]) snprintf(title, title_size, "%s", found_title);
     free(lump);
 }
 
@@ -186,35 +191,12 @@ static void scan_steam_workshop_roots(rt_lan_library *lib, const char *preferred
                                       char *err, size_t errsize, int *failed);
 
 static void read_pack_sidecar(const char *mod_root, const char *map_name, char *pack, size_t pack_size) {
-    snprintf(pack, pack_size, "local");
-    char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/lan_packs/%s.pack", mod_root, map_name);
-    if (n < 0 || n >= (int)sizeof(path)) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    char line[256];
-    if (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
-        if (len) snprintf(pack, pack_size, "%s", line);
-    }
-    fclose(f);
+    if (!rt_lan_read_sidecar_text(mod_root, "lan_packs", map_name, ".pack", pack, pack_size))
+        snprintf(pack, pack_size, "local");
 }
 
 static int read_title_sidecar(const char *mod_root, const char *map_name, char *title, size_t title_size) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/lan_titles/%s.title", mod_root, map_name) >= (int)sizeof(path)) return 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char line[512];
-    int ok = 0;
-    if (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
-        if (len) { snprintf(title, title_size, "%s", line); ok = 1; }
-    }
-    fclose(f);
-    return ok;
+    return rt_lan_read_sidecar_text(mod_root, "lan_titles", map_name, ".title", title, title_size);
 }
 
 static int has_coop_sidecar(const char *mod_root, const char *map_name) {
@@ -256,6 +238,12 @@ static void scan_flat_maps(rt_lan_library *lib, const char *dir, const char *rel
                            char *err, size_t errsize, int *failed) {
     DIR *d = opendir(dir);
     if (!d) return;
+    int metadata_map = source == RT_LAN_MAP_LOCAL || source == RT_LAN_MAP_RECEIVED;
+    char meta_root[PATH_MAX];
+    snprintf(meta_root, sizeof(meta_root), "%s", lib->mod_root);
+    char received_root[PATH_MAX];
+    if (source == RT_LAN_MAP_RECEIVED && rt_lan_overlay_root(lib->mod_root, received_root, sizeof(received_root)) == 0)
+        snprintf(meta_root, sizeof(meta_root), "%s", received_root);
     struct dirent *ent;
     while ((ent = readdir(d))) {
         if (ent->d_name[0] == '.') continue;
@@ -268,20 +256,19 @@ static void scan_flat_maps(rt_lan_library *lib, const char *dir, const char *rel
         if (!realpath(full, real)) continue;
         rt_lan_map tmp;
         memset(&tmp, 0, sizeof(tmp));
-        int metadata_map = source == RT_LAN_MAP_LOCAL || source == RT_LAN_MAP_RECEIVED;
-        char meta_root[PATH_MAX];
-        snprintf(meta_root, sizeof(meta_root), "%s", lib->mod_root);
-        char received_root[PATH_MAX];
-        if (source == RT_LAN_MAP_RECEIVED && rt_lan_overlay_root(lib->mod_root, received_root, sizeof(received_root)) == 0)
-            snprintf(meta_root, sizeof(meta_root), "%s", received_root);
         map_name_from_file(ent->d_name, tmp.name, sizeof(tmp.name));
         tmp.co_op = is_coop_name(tmp.name);
         if (!tmp.co_op && metadata_map)
             tmp.co_op = has_coop_sidecar(meta_root, tmp.name);
-        if (!tmp.co_op) tmp.co_op = bsp_has_class(real, "info_coop_spawn");
+        int need_title = name_is_opaque(tmp.name);
+        if (!tmp.co_op || need_title) {
+            int bsp_coop = 0;
+            bsp_inspect(real, tmp.co_op ? NULL : &bsp_coop,
+                        need_title ? tmp.title : NULL, need_title ? sizeof(tmp.title) : 0);
+            if (!tmp.co_op) tmp.co_op = bsp_coop;
+        }
         if (!tmp.co_op && !show_all) continue;
-        if (name_is_opaque(tmp.name)) bsp_world_title(real, tmp.title, sizeof(tmp.title));
-        if (metadata_map && tmp.source != RT_LAN_MAP_BUILTIN)
+        if (metadata_map)
             read_title_sidecar(meta_root, tmp.name, tmp.title, sizeof(tmp.title));
         char rel[RT_LAN_PATH_MAX];
         if (rel_prefix && *rel_prefix) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
@@ -468,12 +455,7 @@ static void scan_builtin_dir(builtin_name_list *list, const char *dir) {
         char path[PATH_MAX];
         if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) continue;
         struct stat st;
-        if (stat(path, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            // Look for loose maps/mp_coop_*.bsp next to the VPKs.
-            continue;
-        }
-        if (!S_ISREG(st.st_mode)) continue;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         size_t n = strlen(name);
         if (n > 8 && !strcasecmp(name + n - 8, "_dir.vpk"))
             scan_builtin_vpk(list, path);
@@ -662,20 +644,28 @@ static int mkdir_p(const char *path, char *err, size_t errsize) {
     return 0;
 }
 
+static int ensure_dir_real(const char *path, char out[PATH_MAX], char *err, size_t errsize) {
+    if (realpath(path, out)) return 0;
+    if (errno == ENOENT) {
+        if (mkdir_p(path, err, errsize) < 0) return -1;
+        if (realpath(path, out)) return 0;
+    }
+    set_err(err, errsize, "overlay unavailable: %s", strerror(errno));
+    return -1;
+}
+
+static int mkdir_parent(const char *file_path, char *err, size_t errsize) {
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", file_path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    return mkdir_p(parent, err, errsize);
+}
+
 static int write_pack_sidecar(const char *mod_root, const char *map_name, const char *pack,
                               char *err, size_t errsize) {
-    char dir[PATH_MAX], path[PATH_MAX];
-    if (snprintf(dir, sizeof(dir), "%s/lan_packs", mod_root) >= (int)sizeof(dir) ||
-        snprintf(path, sizeof(path), "%s/lan_packs/%s.pack", mod_root, map_name) >= (int)sizeof(path)) {
-        set_err(err, errsize, "path too long");
-        return -1;
-    }
-    if (mkdir_p(dir, err, errsize) < 0) return -1;
-    FILE *f = fopen(path, "w");
-    if (!f) { set_err(err, errsize, "cannot write pack metadata: %s", strerror(errno)); return -1; }
-    fprintf(f, "%s\n", pack);
-    if (fclose(f) != 0) { set_err(err, errsize, "cannot write pack metadata"); return -1; }
-    return 0;
+    return rt_lan_write_sidecar_text(mod_root, "lan_packs", map_name, ".pack", pack, err, errsize);
 }
 
 int rt_lan_library_set_map_pack(const char *mod_root, const char *map_name, const char *pack,
@@ -686,15 +676,7 @@ int rt_lan_library_set_map_pack(const char *mod_root, const char *map_name, cons
         return -1;
     }
     char root_real[PATH_MAX];
-    if (!realpath(mod_root, root_real)) {
-        if (errno == ENOENT) {
-            if (mkdir_p(mod_root, err, errsize) < 0) return -1;
-            if (!realpath(mod_root, root_real)) { set_err(err, errsize, "overlay unavailable"); return -1; }
-        } else {
-            set_err(err, errsize, "overlay unavailable: %s", strerror(errno));
-            return -1;
-        }
-    }
+    if (ensure_dir_real(mod_root, root_real, err, errsize) < 0) return -1;
     return write_pack_sidecar(root_real, map_name, pack, err, errsize);
 }
 
@@ -737,11 +719,10 @@ static int copy_file(const char *src, const char *dst, char *err, size_t errsize
 
 static int same_file_content(const char *a, const char *b, int *same);
 
-static int copy_tree_relative(const char *src_root, const char *rel_dir, const char *dst_root,
-                              char *err, size_t errsize) {
-    char src_dir[PATH_MAX], dst_dir[PATH_MAX];
-    if (snprintf(src_dir, sizeof(src_dir), "%s/%s", src_root, rel_dir) >= (int)sizeof(src_dir) ||
-        snprintf(dst_dir, sizeof(dst_dir), "%s/%s", dst_root, rel_dir) >= (int)sizeof(dst_dir)) {
+static int sync_tree_relative(const char *src_root, const char *rel_dir, const char *dst_root,
+                              int dry_run, char *err, size_t errsize) {
+    char src_dir[PATH_MAX];
+    if (snprintf(src_dir, sizeof(src_dir), "%s/%s", src_root, rel_dir) >= (int)sizeof(src_dir)) {
         set_err(err, errsize, "path too long");
         return -1;
     }
@@ -762,16 +743,9 @@ static int copy_tree_relative(const char *src_root, const char *rel_dir, const c
         if (lstat(src, &st) != 0) continue;
         if (S_ISLNK(st.st_mode)) continue; // never follow or copy symlinks from a pack
         if (S_ISDIR(st.st_mode)) {
-            if (mkdir_p(dst, err, errsize) < 0) { rc = -1; break; }
-            if (copy_tree_relative(src_root, child_rel, dst_root, err, errsize) < 0) { rc = -1; break; }
+            if (!dry_run && mkdir_p(dst, err, errsize) < 0) { rc = -1; break; }
+            if (sync_tree_relative(src_root, child_rel, dst_root, dry_run, err, errsize) < 0) { rc = -1; break; }
         } else if (S_ISREG(st.st_mode)) {
-            char parent[PATH_MAX];
-            snprintf(parent, sizeof(parent), "%s", dst);
-            char *slash = strrchr(parent, '/');
-            if (slash) {
-                *slash = 0;
-                if (mkdir_p(parent, err, errsize) < 0) { rc = -1; break; }
-            }
             struct stat dst_st;
             if (lstat(dst, &dst_st) == 0) {
                 if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
@@ -783,48 +757,9 @@ static int copy_tree_relative(const char *src_root, const char *rel_dir, const c
                     set_err(err, errsize, "a file named %s already exists; refusing to overwrite it", child_rel);
                     rc = -1; break;
                 }
-            } else if (copy_file(src, dst, err, errsize) < 0) { rc = -1; break; }
-        }
-    }
-    closedir(d);
-    return rc;
-}
-
-static int check_tree_conflicts(const char *src_root, const char *rel_dir, const char *dst_root,
-                                char *err, size_t errsize) {
-    char src_dir[PATH_MAX];
-    if (snprintf(src_dir, sizeof(src_dir), "%s/%s", src_root, rel_dir) >= (int)sizeof(src_dir)) {
-        set_err(err, errsize, "path too long"); return -1;
-    }
-    DIR *d = opendir(src_dir);
-    if (!d) return 0;
-    int rc = 0;
-    struct dirent *ent;
-    while ((ent = readdir(d))) {
-        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
-        char rel[PATH_MAX], src[PATH_MAX], dst[PATH_MAX];
-        if (snprintf(rel, sizeof(rel), "%s/%s", rel_dir, ent->d_name) >= (int)sizeof(rel) ||
-            snprintf(src, sizeof(src), "%s/%s", src_root, rel) >= (int)sizeof(src) ||
-            snprintf(dst, sizeof(dst), "%s/%s", dst_root, rel) >= (int)sizeof(dst)) {
-            set_err(err, errsize, "path too long"); rc = -1; break;
-        }
-        struct stat st;
-        if (lstat(src, &st) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (check_tree_conflicts(src_root, rel, dst_root, err, errsize) < 0) { rc = -1; break; }
-        } else if (S_ISREG(st.st_mode)) {
-            struct stat dst_st;
-            if (lstat(dst, &dst_st) == 0) {
-                if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
-                    set_err(err, errsize, "unsafe destination: %s", rel);
-                    rc = -1; break;
-                }
-                int same = 0;
-                if (same_file_content(src, dst, &same) < 0 || !same) {
-                    set_err(err, errsize, "a file named %s already exists; refusing to overwrite it", rel);
-                    rc = -1; break;
-                }
+            } else if (!dry_run) {
+                if (mkdir_parent(dst, err, errsize) < 0) { rc = -1; break; }
+                if (copy_file(src, dst, err, errsize) < 0) { rc = -1; break; }
             }
         }
     }
@@ -852,24 +787,8 @@ int rt_lan_library_set_map_title(const char *mod_root, const char *map_name, con
         return -1;
     }
     char root_real[PATH_MAX];
-    if (!realpath(mod_root, root_real)) {
-        if (errno == ENOENT) {
-            if (mkdir_p(mod_root, err, errsize) < 0) return -1;
-            if (!realpath(mod_root, root_real)) { set_err(err, errsize, "overlay unavailable"); return -1; }
-        } else { set_err(err, errsize, "overlay unavailable: %s", strerror(errno)); return -1; }
-    }
-    char dir[PATH_MAX], path[PATH_MAX];
-    if (snprintf(dir, sizeof(dir), "%s/lan_titles", root_real) >= (int)sizeof(dir) ||
-        snprintf(path, sizeof(path), "%s/lan_titles/%s.title", root_real, map_name) >= (int)sizeof(path)) {
-        set_err(err, errsize, "path too long");
-        return -1;
-    }
-    if (mkdir_p(dir, err, errsize) < 0) return -1;
-    FILE *f = fopen(path, "w");
-    if (!f) { set_err(err, errsize, "cannot write title metadata: %s", strerror(errno)); return -1; }
-    fprintf(f, "%s\n", title);
-    if (fclose(f) != 0) { set_err(err, errsize, "cannot write title metadata"); return -1; }
-    return 0;
+    if (ensure_dir_real(mod_root, root_real, err, errsize) < 0) return -1;
+    return rt_lan_write_sidecar_text(root_real, "lan_titles", map_name, ".title", title, err, errsize);
 }
 
 int rt_lan_library_import_bsp(const char *mod_root, const char *bsp_path,
@@ -887,12 +806,7 @@ int rt_lan_library_import_bsp(const char *mod_root, const char *bsp_path,
         set_err(err, errsize, "not a regular file: %s", bsp_path); return -1;
     }
     char root_real[PATH_MAX];
-    if (!realpath(mod_root, root_real)) {
-        if (errno == ENOENT) {
-            if (mkdir_p(mod_root, err, errsize) < 0) return -1;
-            if (!realpath(mod_root, root_real)) { set_err(err, errsize, "overlay unavailable"); return -1; }
-        } else { set_err(err, errsize, "overlay unavailable: %s", strerror(errno)); return -1; }
-    }
+    if (ensure_dir_real(mod_root, root_real, err, errsize) < 0) return -1;
     char dest_dir[PATH_MAX], dest[PATH_MAX];
     snprintf(dest_dir, sizeof(dest_dir), "%s/maps", root_real);
     if (mkdir_p(dest_dir, err, errsize) < 0) return -1;
@@ -939,14 +853,7 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
     struct dirent *ent;
     int failed = 0;
     char root_real[PATH_MAX];
-    if (!realpath(mod_root, root_real)) {
-        if (errno == ENOENT) {
-            if (mkdir_p(mod_root, err, errsize) < 0) { closedir(md); return -1; }
-            if (!realpath(mod_root, root_real)) {
-                set_err(err, errsize, "overlay unavailable"); closedir(md); return -1;
-            }
-        } else { set_err(err, errsize, "overlay unavailable: %s", strerror(errno)); closedir(md); return -1; }
-    }
+    if (ensure_dir_real(mod_root, root_real, err, errsize) < 0) { closedir(md); return -1; }
     while ((ent = readdir(md))) {
         if (ent->d_name[0] == '.' || !ends_with_bsp(ent->d_name)) continue;
         char src[PATH_MAX];
@@ -978,10 +885,9 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
     pack_base = pack_base ? pack_base + 1 : folder_real;
     char pack[128];
     snprintf(pack, sizeof(pack), "%s", pack_base[0] ? pack_base : "import");
-    static const char *asset_dirs[] = {"materials", "models", "sound", "particles", "scripts", "resource"};
     if (!failed) {
-        for (size_t i = 0; !failed && i < sizeof(asset_dirs) / sizeof(*asset_dirs); ++i) {
-            if (check_tree_conflicts(folder_real, asset_dirs[i], root_real, err, errsize) < 0) failed = 1;
+        for (size_t i = 0; !failed && i < K_ASSET_DIR_COUNT; ++i) {
+            if (sync_tree_relative(folder_real, k_asset_dirs[i], root_real, 1, err, errsize) < 0) failed = 1;
         }
     }
     if (!failed) {
@@ -993,16 +899,11 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
             snprintf(src, sizeof(src), "%s/maps/%s", folder_real, names[i]);
             snprintf(dst, sizeof(dst), "%s/maps/%s", root_real, names[i]);
             struct stat dst_st;
-            if (lstat(dst, &dst_st) == 0) {
-                int same = 0;
-                if (same_file_content(src, dst, &same) == 0 && same) continue;
-                set_err(err, errsize, "a map named %s already exists; refusing to overwrite it", names[i]);
-                failed = 1; break;
-            }
+            if (lstat(dst, &dst_st) == 0) continue; // verified identical in the pre-check pass
             if (copy_file(src, dst, err, errsize) < 0) failed = 1;
         }
-        for (size_t i = 0; !failed && i < sizeof(asset_dirs) / sizeof(*asset_dirs); ++i) {
-            if (copy_tree_relative(folder_real, asset_dirs[i], root_real, err, errsize) < 0) failed = 1;
+        for (size_t i = 0; !failed && i < K_ASSET_DIR_COUNT; ++i) {
+            if (sync_tree_relative(folder_real, k_asset_dirs[i], root_real, 0, err, errsize) < 0) failed = 1;
         }
         for (size_t i = 0; !failed && i < count; ++i) {
             char name[128];
@@ -1078,9 +979,8 @@ static int add_asset_tree(rt_lan_manifest *out, const char *root, const char *re
 
 static int add_loose_assets(rt_lan_manifest *out, const char *root, const rt_lan_limits *limits,
                             char *err, size_t errsize) {
-    static const char *asset_dirs[] = {"materials", "models", "sound", "particles", "scripts", "resource"};
-    for (size_t i = 0; i < sizeof(asset_dirs) / sizeof(*asset_dirs); ++i) {
-        if (add_asset_tree(out, root, asset_dirs[i], limits, err, errsize) < 0) return -1;
+    for (size_t i = 0; i < K_ASSET_DIR_COUNT; ++i) {
+        if (add_asset_tree(out, root, k_asset_dirs[i], limits, err, errsize) < 0) return -1;
     }
     return 0;
 }
@@ -1094,10 +994,7 @@ int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *m
     if (err && errsize) err[0] = 0;
     if (!mod_root || !m) { set_err(err, errsize, "invalid manifest argument"); return -1; }
     char root[PATH_MAX];
-    if (!realpath(mod_root, root)) {
-        if (mkdir_p(mod_root, err, errsize) < 0) return -1;
-        if (!realpath(mod_root, root)) { set_err(err, errsize, "cannot resolve %s: %s", mod_root, strerror(errno)); return -1; }
-    }
+    if (ensure_dir_real(mod_root, root, err, errsize) < 0) return -1;
     for (size_t i = 0; i < m->file_count; ++i) {
         const rt_lan_file *f = &m->files[i];
         if (!f->source[0]) continue;
@@ -1119,13 +1016,7 @@ int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *m
             set_err(err, errsize, "destination already exists, refusing to overwrite: %s", f->path);
             return -1;
         }
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", dst);
-        char *slash = strrchr(parent, '/');
-        if (slash) {
-            *slash = 0;
-            if (mkdir_p(parent, err, errsize) < 0) return -1;
-        }
+        if (mkdir_parent(dst, err, errsize) < 0) return -1;
         char tmp[PATH_MAX + 32];
         if (snprintf(tmp, sizeof(tmp), "%s.lan-tmp-%ld", dst, (long)getpid()) >= (int)sizeof(tmp)) {
             set_err(err, errsize, "path too long");
@@ -1155,10 +1046,7 @@ int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *des
         if (!strcmp(manifest->files[i].path, rel)) { wanted = &manifest->files[i]; break; }
     if (!wanted) return 0;
     char root[PATH_MAX];
-    if (!realpath(dest_root, root)) {
-        if (mkdir_p(dest_root, err, errsize) < 0) return 0;
-        if (!realpath(dest_root, root)) return 0;
-    }
+    if (ensure_dir_real(dest_root, root, err, errsize) < 0) return 0;
     char dest[PATH_MAX];
     if (rt_lan_resolve_under_root(root, rel, 1, dest, sizeof(dest), err, errsize) < 0) return 0;
     struct stat st;
@@ -1181,10 +1069,7 @@ int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *des
         if (!realpath(m->source_path, src_real) || !strcmp(src_real, dest)) continue;
         char hash[65];
         if (rt_lan_sha256_file(src_real, hash, NULL, NULL, 0) < 0 || strcmp(hash, wanted->sha256)) continue;
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", dest);
-        char *slash = strrchr(parent, '/');
-        if (slash) { *slash = 0; if (mkdir_p(parent, err, errsize) < 0) break; }
+        if (mkdir_parent(dest, err, errsize) < 0) break;
         if (link(src_real, dest) != 0) {
             if (copy_file(src_real, dest, err, errsize) < 0) break;
         }
@@ -1338,52 +1223,45 @@ static void workshop_roots_add(char roots[][PATH_MAX], size_t *count, size_t max
     snprintf(roots[(*count)++], PATH_MAX, "%s", real);
 }
 
-static void scan_steam_workshop_roots(rt_lan_library *lib, const char *preferred, int show_all,
-                                      char *err, size_t errsize, int *failed) {
-    char roots[8][PATH_MAX];
+static size_t collect_steam_workshop_roots(char roots[][PATH_MAX], size_t max, const char *preferred) {
     size_t count = 0;
     char candidate[PATH_MAX];
-    workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), preferred);
+    workshop_roots_add(roots, &count, max, preferred);
     if (workshop_from_steamapps_path(rt_linux_root(), candidate, sizeof(candidate)))
-        workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+        workshop_roots_add(roots, &count, max, candidate);
     if (workshop_from_steamapps_path(rt_game_root(), candidate, sizeof(candidate)))
-        workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+        workshop_roots_add(roots, &count, max, candidate);
     const char *home = getenv("HOME");
     if (home && *home) {
-        const char *forms[] = {
+        static const char *const forms[] = {
             "%s/Library/Application Support/Steam/steamapps/workshop/content/620",
             "%s/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/workshop/content/620",
             "%s/.steam/steam/steamapps/workshop/content/620",
         };
         for (size_t i = 0; i < sizeof(forms) / sizeof(*forms); ++i) {
             if (snprintf(candidate, sizeof(candidate), forms[i], home) < (int)sizeof(candidate))
-                workshop_roots_add(roots, &count, sizeof(roots) / sizeof(*roots), candidate);
+                workshop_roots_add(roots, &count, max, candidate);
         }
     }
+    return count;
+}
+
+static void scan_steam_workshop_roots(rt_lan_library *lib, const char *preferred, int show_all,
+                                      char *err, size_t errsize, int *failed) {
+    char roots[8][PATH_MAX];
+    size_t count = collect_steam_workshop_roots(roots, sizeof(roots) / sizeof(*roots), preferred);
     for (size_t i = 0; i < count && !*failed; ++i)
         scan_steam_workshop(lib, roots[i], show_all, err, errsize, failed);
 }
 
 int rt_lan_default_workshop_root(char *out, size_t size) {
     if (!out || !size) return 0;
+    char roots[8][PATH_MAX];
+    size_t count = collect_steam_workshop_roots(roots, sizeof(roots) / sizeof(*roots), NULL);
     char chosen[PATH_MAX] = "";
-    char candidate[PATH_MAX];
-    if (workshop_from_steamapps_path(rt_linux_root(), candidate, sizeof(candidate)) &&
-        consider_workshop_candidate(chosen, candidate) == 2) goto done;
-    if (workshop_from_steamapps_path(rt_game_root(), candidate, sizeof(candidate)) &&
-        consider_workshop_candidate(chosen, candidate) == 2) goto done;
-    const char *home = getenv("HOME");
-    if (home) {
-        const char *forms[] = {
-            "%s/Library/Application Support/Steam/steamapps/workshop/content/620",
-            "%s/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/workshop/content/620",
-        };
-        for (size_t i = 0; i < sizeof(forms) / sizeof(*forms); ++i) {
-            if (snprintf(candidate, sizeof(candidate), forms[i], home) >= (int)sizeof(candidate)) continue;
-            if (consider_workshop_candidate(chosen, candidate) == 2) break;
-        }
+    for (size_t i = 0; i < count; ++i) {
+        if (consider_workshop_candidate(chosen, roots[i]) == 2) break;
     }
-done:
     if (!chosen[0]) return 0;
     snprintf(out, size, "%s", chosen);
     return 1;
@@ -1530,58 +1408,29 @@ static int acf_find_published(const workshop_manifest_entry *entries, size_t cou
     return 0;
 }
 
-static int numeric_id_plausible(const char *s) {
+int rt_lan_workshop_id_plausible(const char *s) {
     if (!s || !*s) return 0;
-    size_t n = strlen(s), digits = 0;
+    size_t n = strlen(s);
     for (size_t i = 0; i < n; ++i) {
-        if (s[i] >= '0' && s[i] <= '9') ++digits;
-        else return 0;
+        if (s[i] < '0' || s[i] > '9') return 0;
     }
     // PublishedFileIds are currently 10 digits, but allow a little headroom;
     // 18-digit UGC manifest handles are not published file ids.
-    return n >= 5 && n <= 13 && digits == n;
+    return n >= 5 && n <= 13;
 }
 
 static int find_appworkshop_acf(char *out, size_t out_size) {
     const rt_game_profile *profile = rt_game_profile_current();
     const char *appid = profile && profile->app_id && *profile->app_id ? profile->app_id : "620";
-    char workshop_root[PATH_MAX];
-    if (rt_lan_default_workshop_root(workshop_root, sizeof(workshop_root))) {
-        char *content = strstr(workshop_root, "/content/");
-        if (content) {
-            size_t prefix = (size_t)(content - workshop_root);
-            if (snprintf(out, out_size, "%.*s/appworkshop_%s.acf", (int)prefix, workshop_root, appid) < (int)out_size) {
-                FILE *f = fopen(out, "rb");
-                if (f) { fclose(f); return 1; }
-            }
-        }
-    }
-    const char *roots[] = {rt_linux_root(), rt_game_root()};
-    for (size_t i = 0; i < 2; ++i) {
-        const char *root = roots[i];
-        if (!root || !*root) continue;
-        const char *marker = strstr(root, "/steamapps/");
-        if (!marker) marker = strstr(root, "/steamapps");
-        if (!marker) continue;
-        size_t prefix = (size_t)(marker - root) + strlen("/steamapps");
-        if (snprintf(out, out_size, "%.*s/workshop/appworkshop_%s.acf", (int)prefix, root, appid) < (int)out_size) {
+    char roots[8][PATH_MAX];
+    size_t count = collect_steam_workshop_roots(roots, sizeof(roots) / sizeof(*roots), NULL);
+    for (size_t i = 0; i < count; ++i) {
+        const char *content = strstr(roots[i], "/content/");
+        if (!content) continue;
+        size_t prefix = (size_t)(content - roots[i]);
+        if (snprintf(out, out_size, "%.*s/appworkshop_%s.acf", (int)prefix, roots[i], appid) < (int)out_size) {
             FILE *f = fopen(out, "rb");
             if (f) { fclose(f); return 1; }
-        }
-    }
-    const char *home = getenv("HOME");
-    if (home && *home) {
-        const char *rel[] = {
-            "/Library/Application Support/Steam/steamapps/workshop/appworkshop_%s.acf",
-            "/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/workshop/appworkshop_%s.acf",
-        };
-        for (size_t i = 0; i < sizeof(rel) / sizeof(*rel); ++i) {
-            char tail[PATH_MAX];
-            if (snprintf(tail, sizeof(tail), rel[i], appid) >= (int)sizeof(tail)) continue;
-            if (snprintf(out, out_size, "%s%s", home, tail) < (int)out_size) {
-                FILE *f = fopen(out, "rb");
-                if (f) { fclose(f); return 1; }
-            }
         }
     }
     return 0;
@@ -1633,45 +1482,90 @@ static int resolve_workshop_id_from_thumbs(const rt_lan_library *lib, const rt_l
     if (slash) {
         *slash = 0;
         if (workshop_id_from_thumb_dir(parent, out, out_size)) return 1;
-        if (strlen(parent) > 6 && !strcmp(parent + strlen(parent) - 6, "/maps")) {
-            parent[strlen(parent) - 5] = 0;
+        size_t plen = strlen(parent);
+        if (plen > 5 && !strcmp(parent + plen - 5, "/maps")) {
+            parent[plen - 5] = 0;
             if (workshop_id_from_thumb_dir(parent, out, out_size)) return 1;
         }
     }
     return 0;
 }
 
+#if !TARGET_OS_IPHONE
+// Ask Steam's ISteamUGC for the install folder of each subscribed Workshop item.
+// Portal 2's legacy UGC folders are named by their UGC manifest handle, so the
+// folder basename maps that handle back to a publishedfileid even when
+// appworkshop_620.acf is absent.
+static void resolve_workshop_ids_from_steam_ugc(rt_lan_library *lib) {
+    int need = 0;
+    for (size_t i = 0; i < lib->count; ++i) {
+        if (!lib->maps[i].workshop_id[0] && lib->maps[i].pack[0] && strcmp(lib->maps[i].pack, "local") != 0) {
+            need = 1;
+            break;
+        }
+    }
+    if (!need) return;
+    const char *path = steam_dylib_path();
+    if (!path || !*path) return;
+    void *h = dlopen(path, RTLD_NOLOAD | RTLD_NOW);
+    if (!h) h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    void *(*SteamUGC)(void) = (void *(*)(void))dlsym(h, "SteamAPI_SteamUGC_v016");
+    if (!SteamUGC) SteamUGC = (void *(*)(void))dlsym(h, "SteamAPI_SteamUGC_v014");
+    uint32_t (*num_subs)(void *) = (uint32_t (*)(void *))dlsym(h, "SteamAPI_ISteamUGC_GetNumSubscribedItems");
+    uint32_t (*subs)(void *, uint64_t *, uint32_t) =
+        (uint32_t (*)(void *, uint64_t *, uint32_t))dlsym(h, "SteamAPI_ISteamUGC_GetSubscribedItems");
+    bool (*install)(void *, uint64_t, uint64_t *, char *, uint32_t, uint32_t *) =
+        (bool (*)(void *, uint64_t, uint64_t *, char *, uint32_t, uint32_t *))dlsym(h, "SteamAPI_ISteamUGC_GetItemInstallInfo");
+    if (!SteamUGC || !num_subs || !subs || !install) { dlclose(h); return; }
+    void *ugc = SteamUGC();
+    if (!ugc) { dlclose(h); return; }
+    uint32_t n = num_subs(ugc);
+    if (!n) { dlclose(h); return; }
+    uint64_t *ids = calloc(n, sizeof(*ids));
+    if (!ids) { dlclose(h); return; }
+    uint32_t got = subs(ugc, ids, n);
+    for (uint32_t i = 0; i < got; ++i) {
+        uint64_t size = 0;
+        char folder[PATH_MAX] = "";
+        uint32_t stamp = 0;
+        if (!install(ugc, ids[i], &size, folder, sizeof(folder), &stamp)) continue;
+        size_t flen = strlen(folder);
+        while (flen > 1 && folder[flen - 1] == '/') folder[--flen] = 0;
+        const char *base = strrchr(folder, '/');
+        base = base ? base + 1 : folder;
+        if (!*base) continue;
+        for (size_t j = 0; j < lib->count; ++j) {
+            rt_lan_map *m = &lib->maps[j];
+            if (!m->workshop_id[0] && !strcmp(m->pack, base))
+                snprintf(m->workshop_id, sizeof(m->workshop_id), "%llu", (unsigned long long)ids[i]);
+        }
+    }
+    free(ids);
+    dlclose(h);
+}
+#endif
+
 static void resolve_workshop_ids(rt_lan_library *lib) {
     workshop_manifest_entry *entries = NULL;
     size_t entry_count = 0;
     char acf[PATH_MAX] = "";
-    int found_acf = find_appworkshop_acf(acf, sizeof(acf));
-    if (found_acf)
+    if (find_appworkshop_acf(acf, sizeof(acf)))
         parse_appworkshop_acf(acf, &entries, &entry_count);
-    size_t resolved_count = 0;
     for (size_t i = 0; i < lib->count; ++i) {
         rt_lan_map *m = &lib->maps[i];
         m->workshop_id[0] = 0;
         char resolved[32];
         if (acf_find_published(entries, entry_count, m->pack, resolved, sizeof(resolved))) {
             snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", resolved);
-            ++resolved_count;
-        } else if (numeric_id_plausible(m->pack)) {
+        } else if (rt_lan_workshop_id_plausible(m->pack)) {
             snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", m->pack);
-            ++resolved_count;
         } else if (resolve_workshop_id_from_thumbs(lib, m, resolved, sizeof(resolved))) {
             snprintf(m->workshop_id, sizeof(m->workshop_id), "%s", resolved);
-            ++resolved_count;
         }
     }
-    if (lib->count) {
-        fprintf(stderr, "[lan] Workshop ids: acf=%s mappings=%zu resolved=%zu/%zu\n",
-                found_acf ? acf : "(not found)", entry_count, resolved_count, lib->count);
-        for (size_t i = 0; i < lib->count && i < 8; ++i) {
-            const rt_lan_map *m = &lib->maps[i];
-            fprintf(stderr, "[lan] map name=%s source=%d pack=%s workshop_id=%s path=%s\n",
-                    m->name, (int)m->source, m->pack, m->workshop_id, m->source_path);
-        }
-    }
+#if !TARGET_OS_IPHONE
+    resolve_workshop_ids_from_steam_ugc(lib);
+#endif
     free(entries);
 }
