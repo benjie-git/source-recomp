@@ -2006,10 +2006,14 @@ static int join_cancel_cb(void *ctx) {
         int rc = 0;
         int udpPort = udpHint > 0 ? udpHint : RT_LAN_UDP_PORT_DEFAULT;
         if (builtinHost) {
-            // Built-in host: no HTTP manifest or file transfer needed.
-            [strong enqueueMain:^{
-                if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Built-in co-op level — waiting for host server…";
-            }];
+            // Built-in host: no files to transfer, but the host still needs
+            // /v1/done before it starts the map.
+            rc = rt_lan_client_confirm_done(host.UTF8String, port, pairing.UTF8String, 5000, err, sizeof(err));
+            if (rc == 0) {
+                [strong enqueueMain:^{
+                    if (atomic_load(&strong->_joinActive)) strong.joinStatusLabel.stringValue = @"Built-in co-op level — waiting for host server…";
+                }];
+            }
         } else {
             rc = rt_lan_client_fetch_info(host.UTF8String, port, &limits, expectGame.UTF8String,
                                           expectMod.UTF8String, &fresh, &opt, err, sizeof(err));

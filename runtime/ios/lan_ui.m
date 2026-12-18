@@ -1746,10 +1746,15 @@ static int host_udp_ready(const char *host, int port) {
         int rc = 0;
         int udpPort = udpHint > 0 ? udpHint : RT_LAN_UDP_PORT_DEFAULT;
         if (builtinHost) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (atomic_load(&strong->_joining))
-                    strong.statusLabel.text = @"Built-in co-op level — waiting for host server…";
-            });
+            // Built-in host: no files to transfer, but the host still needs
+            // /v1/done before it starts the map.
+            rc = rt_lan_client_confirm_done(host.UTF8String, port, pairing.UTF8String, 5000, err, sizeof(err));
+            if (rc == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (atomic_load(&strong->_joining))
+                        strong.statusLabel.text = @"Built-in co-op level — waiting for host server…";
+                });
+            }
         } else {
             rt_lan_manifest fresh;
             rt_lan_manifest_init(&fresh);
