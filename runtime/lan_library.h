@@ -38,6 +38,7 @@ typedef struct {
     int show_all;              // include maps outside the mp_coop_ filter
     int include_builtin;       // include the built-in Portal 2 co-op campaign
     int builtin_only;          // scan only the built-in Portal 2 co-op campaign
+    int include_default_workshop_roots; // also scan all known Steam Workshop roots
 } rt_lan_scan_options;
 
 int rt_lan_library_scan(rt_lan_library *lib, const rt_lan_scan_options *options,
@@ -89,3 +90,5 @@ int rt_lan_library_reuse_existing_map_into(const char *mod_root, const char *des
 
 // Standard macOS Workshop path (best effort); returns 1 if it exists.
 int rt_lan_default_workshop_root(char *out, size_t size);
+// 1 when s looks like a Steam Workshop publishedfileid (5-13 ASCII digits).
+int rt_lan_workshop_id_plausible(const char *s);

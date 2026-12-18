@@ -28,20 +28,6 @@ class ClientDllTests(unittest.TestCase):
         self.assertEqual(destination, self.user / 'portal2/bin/client.dll')
         self.assertEqual(destination.read_bytes(), b'real-client-dll')
         self.assertFalse((self.game / 'portal2/bin/client.dll').exists())
-        # Old placeholders in the user overlay are removed (both legacy paths).
-        for relative in client_dll.LEGACY_OVERLAYS:
-            stub = self.user / relative
-            stub.parent.mkdir(parents=True, exist_ok=True)
-            stub.write_bytes(client_dll.LEGACY_PLACEHOLDER)
-        real = self.user / 'portal2/bin/client.dll'
-        real.write_bytes(b'real-client-dll')
-        keep = self.user / 'bin/client.dll'
-        keep.write_bytes(b'user-real-dll')
-        client_dll.install(self.config)
-        self.assertEqual(real.read_bytes(), b'real-client-dll')
-        self.assertFalse((self.user / 'portal2/bin/client.dll').read_bytes() == client_dll.LEGACY_PLACEHOLDER)
-        # A real file at the legacy path is not mistaken for the placeholder.
-        self.assertEqual(keep.read_bytes(), b'user-real-dll')
 
     def test_real_user_overlay_file_is_kept_without_depot(self):
         destination = self.user / 'portal2/bin/client.dll'
@@ -64,13 +50,6 @@ class ClientDllTests(unittest.TestCase):
         self.assertEqual(destination, self.user / 'portal2/bin/client.dll')
         self.assertEqual(destination.read_bytes(), b'steam-windows-install')
         self.assertEqual(source.read_bytes(), b'steam-windows-install')
-
-    def test_placeholder_in_user_overlay_is_replaced_by_real_file(self):
-        destination = self.user / 'portal2/bin/client.dll'
-        destination.parent.mkdir(parents=True)
-        destination.write_bytes(client_dll.LEGACY_PLACEHOLDER)
-        client_dll.install(self.config)
-        self.assertEqual(destination.read_bytes(), b'real-client-dll')
 
     def test_missing_depot_raises_and_build_only_warns(self):
         (self.depot / 'portal2/bin/client.dll').unlink()

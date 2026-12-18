@@ -85,8 +85,18 @@ int rt_lan_resolve_under_root(const char *root, const char *relpath, int for_wri
 
 // Local LAN IPv4 address (prefers en0/private ranges); 0 on success.
 int rt_lan_local_ip(char *out, size_t size);
+// Score an IPv4 address in host byte order (private > other > link-local > loopback/0).
+// If ifname is non-NULL, prefers en* and en0 interfaces. Returns -1 for invalid/loopback.
+int rt_lan_ipv4_score(const char *ifname, uint32_t host_order_ip);
+// Source A2S_INFO UDP probe with challenge retry; returns 1 when the host answers.
+int rt_lan_host_udp_ready(const char *host, int port);
 // Generate a numeric pairing code (at least 6 digits) for LAN sessions.
 int rt_lan_generate_pairing_code(char *out, size_t out_size);
+// Atomic sidecar text file I/O under <root>/<dir>/<name><suffix>.
+int rt_lan_write_sidecar_text(const char *root, const char *dir, const char *name,
+                              const char *suffix, const char *value, char *err, size_t errsize);
+int rt_lan_read_sidecar_text(const char *root, const char *dir, const char *name,
+                             const char *suffix, char *out, size_t out_size);
 
 // ---- Server ---------------------------------------------------------------
 typedef struct rt_lan_server rt_lan_server;

@@ -461,7 +461,6 @@ static int jp_string(JsonParser *p, char *out, size_t cap) {
 static int jp_u64(JsonParser *p, uint64_t *out) {
     jp_ws(p);
     if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') { jp_err(p, "expected number"); return -1; }
-    size_t start = p->pos;
     if (p->s[p->pos] == '0' && p->pos + 1 < p->len && p->s[p->pos + 1] >= '0' && p->s[p->pos + 1] <= '9') {
         jp_err(p, "leading zero"); return -1;
     }
@@ -472,7 +471,6 @@ static int jp_u64(JsonParser *p, uint64_t *out) {
         v = v * 10 + digit;
         ++p->pos;
     }
-    if (p->pos == start) { jp_err(p, "expected number"); return -1; }
     *out = v;
     return 0;
 }
@@ -632,7 +630,6 @@ static int jp_manifest_object(JsonParser *p, rt_lan_manifest *out, const rt_lan_
                     break;
                 }
             }
-            if (sum > limits->max_total) { jp_err(p, "manifest exceeds total size limit"); return -1; }
             files_sum = sum;
             have_files = 1;
         } else {
@@ -815,7 +812,21 @@ int rt_lan_resolve_under_root(const char *root, const char *relpath, int for_wri
     return 0;
 }
 
-// ---- Local IP -------------------------------------------------------------
+// ---- Local IP & UDP probe -------------------------------------------------
+int rt_lan_ipv4_score(const char *ifname, uint32_t addr) {
+    if (!addr || (addr >> 24) == 0 || (addr >> 24) == 127) return -1; // loopback / unspecified
+    int score;
+    if ((addr >> 16) == 0xa9fe) score = 0;                          // 169.254 link-local
+    else if ((addr >> 24) == 10 || (addr >> 16) == 0xc0a8 ||
+             (addr >> 20) == 0xac1) score = 10;                    // private LAN
+    else score = 3;
+    if (ifname) {
+        if (!strncmp(ifname, "en", 2)) score += 2;
+        if (!strcmp(ifname, "en0")) score += 1;
+    }
+    return score;
+}
+
 int rt_lan_local_ip(char *out, size_t size) {
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0) return -1;
@@ -828,15 +839,7 @@ int rt_lan_local_ip(char *out, size_t size) {
         struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
         char ip[INET_ADDRSTRLEN];
         if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) continue;
-        uint32_t addr = ntohl(sin->sin_addr.s_addr);
-        if (!addr || (addr >> 24) == 0 || (addr >> 24) == 127) continue;
-        int score;
-        if ((addr >> 16) == 0xa9fe) score = 0;                 // 169.254 link-local
-        else if ((addr >> 24) == 10 || (addr >> 16) == 0xc0a8 ||
-                 (addr >> 20) == 0xac1) score = 10;           // private LAN
-        else score = 3;
-        if (!strncmp(ifa->ifa_name, "en", 2)) score += 2;
-        if (!strcmp(ifa->ifa_name, "en0")) score += 1;
+        int score = rt_lan_ipv4_score(ifa->ifa_name, ntohl(sin->sin_addr.s_addr));
         if (score > best_score) {
             best_score = score;
             snprintf(best, sizeof(best), "%s", ip);
@@ -847,6 +850,45 @@ int rt_lan_local_ip(char *out, size_t size) {
         if (snprintf(out, size, "%s", best) < (int)size) result = 0;
     }
     return result;
+}
+
+// Source A2S_INFO probe: wait until the host's listen server answers on UDP
+// before queuing `connect`.
+int rt_lan_host_udp_ready(const char *host, int port) {
+    if (!host || !*host || port <= 0 || port > 65535) return 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { freeaddrinfo(res); return 0; }
+    struct timeval tv = {0, 300000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr = ((const struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    static const unsigned char query[] = {
+        0xff, 0xff, 0xff, 0xff, 'T', 'S', 'o', 'u', 'r', 'c', 'e', ' ',
+        'E', 'n', 'g', 'i', 'n', 'e', ' ', 'Q', 'u', 'e', 'r', 'y', 0
+    };
+    unsigned char reply[64];
+    int ready = 0;
+    sendto(fd, query, sizeof(query), 0, (const struct sockaddr *)&addr, sizeof(addr));
+    ssize_t n = recv(fd, reply, sizeof(reply), 0);
+    if (n >= 9 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff && reply[4] == 'A') {
+        unsigned char challenged[sizeof(query) + 4];
+        memcpy(challenged, query, sizeof(query));
+        memcpy(challenged + sizeof(query), reply + 5, 4);
+        sendto(fd, challenged, sizeof(challenged), 0, (const struct sockaddr *)&addr, sizeof(addr));
+        n = recv(fd, reply, sizeof(reply), 0);
+    }
+    if (n >= 5 && reply[0] == 0xff && reply[1] == 0xff && reply[2] == 0xff && reply[3] == 0xff) ready = 1;
+    close(fd);
+    return ready;
 }
 
 int rt_lan_generate_pairing_code(char *out, size_t out_size) {
@@ -948,12 +990,6 @@ static void append_url_encoded(StrBuf *b, const char *path) {
             sb_put(b, esc, 3);
         }
     }
-}
-
-static int server_manifest_has(const rt_lan_server *s, const char *relpath) {
-    for (size_t i = 0; i < s->manifest.file_count; ++i)
-        if (!strcmp(s->manifest.files[i].path, relpath)) return 1;
-    return 0;
 }
 
 static int request_header_value(const char *req, const char *name, char *out, size_t cap) {
@@ -1119,25 +1155,28 @@ static void server_handle(rt_lan_server *s, int fd) {
             fprintf(stderr, "[lan] GET %s -> 400 (path)\n", target);
             return;
         }
+        char resolved[PATH_MAX];
+        int listed = 0;
+        int override_source = 0;
         pthread_mutex_lock(&s->lock);
-        int listed = s->has_manifest && server_manifest_has(s, decoded);
+        if (s->has_manifest) {
+            for (size_t i = 0; i < s->manifest.file_count; ++i) {
+                if (!strcmp(s->manifest.files[i].path, decoded)) {
+                    listed = 1;
+                    if (s->manifest.files[i].source[0]) {
+                        snprintf(resolved, sizeof(resolved), "%s", s->manifest.files[i].source);
+                        override_source = 1;
+                    }
+                    break;
+                }
+            }
+        }
         pthread_mutex_unlock(&s->lock);
         if (!listed) {
             send_simple(fd, 404, "Not Found", "file not in manifest\n");
             fprintf(stderr, "[lan] GET %s -> 404\n", target);
             return;
         }
-        char resolved[PATH_MAX];
-        int override_source = 0;
-        pthread_mutex_lock(&s->lock);
-        for (size_t i = 0; i < s->manifest.file_count; ++i) {
-            if (!strcmp(s->manifest.files[i].path, decoded) && s->manifest.files[i].source[0]) {
-                snprintf(resolved, sizeof(resolved), "%s", s->manifest.files[i].source);
-                override_source = 1;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&s->lock);
         if (override_source) {
             char real[PATH_MAX];
             struct stat ost;
@@ -1216,7 +1255,7 @@ static void *server_main(void *arg) {
         int ready = poll(&pfd, 1, 100);
         if (ready <= 0) continue;
         int fd = accept(s->listen_fd, NULL, NULL);
-        if (fd < 0) { if (errno == EINTR) continue; continue; }
+        if (fd < 0) continue;
         set_nosigpipe(fd);
         struct timeval tv = {5, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1284,14 +1323,11 @@ int rt_lan_server_start(rt_lan_server **out, const char *bind_ip, int port, cons
     s->session_deadline_ms = mono_ms() + RT_LAN_SESSION_TIMEOUT_MS;
     s->port = ntohs(addr.sin_port);
     s->limits = effective_limits(limits);
-    s->root = strdup(root);
-    if (!s->root) { set_err(err, errsize, "out of memory"); close(fd); free(s); return -1; }
     char root_real[PATH_MAX];
     if (!realpath(root, root_real)) {
         set_err(err, errsize, "root unavailable: %s", strerror(errno));
-        close(fd); free(s->root); free(s); return -1;
+        close(fd); free(s); return -1;
     }
-    free(s->root);
     s->root = strdup(root_real);
     if (!s->root) { close(fd); free(s); set_err(err, errsize, "out of memory"); return -1; }
     pthread_mutex_init(&s->lock, NULL);
@@ -1712,7 +1748,7 @@ static int write_all_fd(int fd, const void *data, size_t len) {
     return 0;
 }
 
-static int write_sidecar_text(const char *root, const char *dir, const char *name,
+int rt_lan_write_sidecar_text(const char *root, const char *dir, const char *name,
                               const char *suffix, const char *value, char *err, size_t errsize) {
     char d[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
     if (snprintf(d, sizeof(d), "%s/%s", root, dir) >= (int)sizeof(d) ||
@@ -1732,6 +1768,25 @@ static int write_sidecar_text(const char *root, const char *dir, const char *nam
         return -1;
     }
     return 0;
+}
+
+int rt_lan_read_sidecar_text(const char *root, const char *dir, const char *name,
+                             const char *suffix, char *out, size_t out_size) {
+    if (!root || !dir || !name || !suffix || !out || !out_size) return 0;
+    out[0] = 0;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s/%s%s", root, dir, name, suffix) >= (int)sizeof(path)) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        buf[--n] = 0;
+    if (!n) return 0;
+    snprintf(out, out_size, "%s", buf);
+    return 1;
 }
 
 static void remove_tree(const char *path) {
@@ -1757,14 +1812,14 @@ static void remove_tree(const char *path) {
 
 static int write_download_metadata(const char *root, const rt_lan_manifest *m,
                                    char *err, size_t errsize) {
-    (void)err; (void)errsize;
-    if (!root || !m) return -1;
+    if (!root || !m) { set_err(err, errsize, "invalid metadata arguments"); return -1; }
     size_t bsp_count = 0;
     for (size_t i = 0; i < m->file_count; ++i) {
         const char *path = m->files[i].path;
         size_t n = strlen(path);
         if (n > 4 && !strcasecmp(path + n - 4, ".bsp")) ++bsp_count;
     }
+    int rc = 0;
     for (size_t i = 0; i < m->file_count; ++i) {
         const char *path = m->files[i].path;
         size_t n = strlen(path);
@@ -1779,20 +1834,22 @@ static int write_download_metadata(const char *root, const rt_lan_manifest *m,
         if (strchr(map_name, '/') || strchr(map_name, '\\')) continue;
         int primary = (m->map_name[0] && !strcmp(map_name, m->map_name)) ||
                       (!m->map_name[0] && bsp_count == 1);
-        char merr[256] = "";
-        if (write_sidecar_text(root, "lan_coop", map_name, ".coop", "1", merr, sizeof(merr)) < 0)
-            fprintf(stderr, "[lan] metadata: %s\n", merr);
+        if (rt_lan_write_sidecar_text(root, "lan_coop", map_name, ".coop", "1",
+                                      rc == 0 ? err : NULL, rc == 0 ? errsize : 0) < 0)
+            rc = -1;
         if (primary) {
             const char *pack = m->workshop_id[0] ? m->workshop_id : m->map_pack;
             if (pack && *pack && strcmp(pack, "local") != 0)
-                if (write_sidecar_text(root, "lan_packs", map_name, ".pack", pack, merr, sizeof(merr)) < 0)
-                    fprintf(stderr, "[lan] metadata: %s\n", merr);
+                if (rt_lan_write_sidecar_text(root, "lan_packs", map_name, ".pack", pack,
+                                              rc == 0 ? err : NULL, rc == 0 ? errsize : 0) < 0)
+                    rc = -1;
             if (m->map_title[0])
-                if (write_sidecar_text(root, "lan_titles", map_name, ".title", m->map_title, merr, sizeof(merr)) < 0)
-                    fprintf(stderr, "[lan] metadata: %s\n", merr);
+                if (rt_lan_write_sidecar_text(root, "lan_titles", map_name, ".title", m->map_title,
+                                              rc == 0 ? err : NULL, rc == 0 ? errsize : 0) < 0)
+                    rc = -1;
         }
     }
-    return 0;
+    return rc;
 }
 
 int rt_lan_client_sync(const char *host, int port, const char *root, const rt_lan_manifest *manifest,
@@ -2031,11 +2088,6 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
                 }
                 if (snprintf(src, sizeof(src), "%s/%s", staging, f->path) >= (int)sizeof(src)) {
                     set_err(err, errsize, "staging path too long for %s", f->path);
-                    result = -1; break;
-                }
-                struct stat st;
-                if (lstat(dest, &st) == 0) {
-                    set_err(err, errsize, "destination already exists, refusing to replace: %s", f->path);
                     result = -1; break;
                 }
                 if (link(src, dest) != 0) {

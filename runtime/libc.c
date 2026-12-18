@@ -307,11 +307,7 @@ static int dir_entries_uncached(const char *path, RtDirEntry **entries, size_t *
         if (!visible) return -1;
         if (stat(visible, &info)) return -1;
         if (!S_ISDIR(info.st_mode)) { errno = ENOTDIR; return -1; }
-        char lan_root[PATH_MAX];
-        if (rt_paths_lan_overlay_root(lan_root)) {
-            int n = snprintf(sources[0], sizeof(sources[0]), "%s/%s", lan_root, relative);
-            if (n > 0 && n < (int)sizeof(sources[0])) { lan_present = 1; source_count = 1; }
-        }
+        if (rt_paths_lan_overlay_path(relative, sources[0])) { lan_present = 1; source_count = 1; }
         if (rt_path_overlay(relative, sources[source_count])) return -1;
         ++source_count;
         char lower[2][PATH_MAX]; int lower_count = rt_path_lower(relative, lower);

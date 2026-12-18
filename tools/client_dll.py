@@ -19,8 +19,6 @@ from pathlib import Path
 import localconfig
 
 RELATIVE = 'portal2/bin/client.dll'
-LEGACY_PLACEHOLDER = b'source-recomp client.dll crc placeholder\n'
-LEGACY_OVERLAYS = ('portal2/bin/client.dll', 'bin/client.dll')
 
 
 class MissingClientDll(Exception):
@@ -32,15 +30,6 @@ def _contents(path):
         return path.read_bytes()
     except OSError:
         return None
-
-
-def _remove_legacy_placeholders(user_dir):
-    for relative in LEGACY_OVERLAYS:
-        path = user_dir / relative
-        if path.is_symlink() or not path.is_file():
-            continue
-        if _contents(path) == LEGACY_PLACEHOLDER:
-            path.unlink(missing_ok=True)
 
 
 def _user_dir(config):
@@ -81,16 +70,13 @@ def install(config):
     if (config.get('game') or 'portal2') != 'portal2':
         return None
     user_dir = _user_dir(config)
-    _remove_legacy_placeholders(user_dir)
     destination = user_dir / RELATIVE
-    existing = _contents(destination)
-    if existing and existing != LEGACY_PLACEHOLDER:
+    if _contents(destination):
         return destination
     game_root = Path(config['game_root']).expanduser()
     source = None
     for candidate in _sources(config, game_root):
-        contents = _contents(candidate)
-        if contents and contents != LEGACY_PLACEHOLDER:
+        if _contents(candidate):
             source = candidate
             break
     if source is None:
