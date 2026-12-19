@@ -210,6 +210,54 @@ int rt_lan_copy_manifest(rt_lan_manifest *dst, const rt_lan_manifest *src) {
     return 0;
 }
 
+static int cmp_file_ptr(const void *a, const void *b) {
+    const rt_lan_file *fa = *(const rt_lan_file *const *)a;
+    const rt_lan_file *fb = *(const rt_lan_file *const *)b;
+    return strcmp(fa->path, fb->path);
+}
+
+int rt_lan_manifest_id(const rt_lan_manifest *m, char out[17]) {
+    if (!m || !out) return -1;
+    const rt_lan_file **sorted = NULL;
+    if (m->file_count) {
+        sorted = malloc(m->file_count * sizeof(*sorted));
+        if (!sorted) return -1;
+        for (size_t i = 0; i < m->file_count; ++i) sorted[i] = &m->files[i];
+        qsort(sorted, m->file_count, sizeof(*sorted), cmp_file_ptr);
+    }
+    sha256_ctx c;
+    sha256_init(&c);
+    for (size_t i = 0; i < m->file_count; ++i) {
+        const unsigned char nul = 0, nl = '\n';
+        sha256_update(&c, sorted[i]->path, strlen(sorted[i]->path));
+        sha256_update(&c, &nul, 1);
+        sha256_update(&c, sorted[i]->sha256, strlen(sorted[i]->sha256));
+        sha256_update(&c, &nl, 1);
+    }
+    free(sorted);
+    char hex[65];
+    sha256_final(&c, hex);
+    memcpy(out, hex, 16);
+    out[16] = 0;
+    return 0;
+}
+
+int rt_lan_received_pack_root(const char *mod_root, const rt_lan_manifest *m, char *out, size_t out_size) {
+    if (!mod_root || !*mod_root || !m || !out || !out_size) return -1;
+    char id[17];
+    if (rt_lan_manifest_id(m, id) < 0) return -1;
+    int n = snprintf(out, out_size, "%s/%s/%s", mod_root, RT_LAN_OVERLAY_DIR, id);
+    return (n < 0 || n >= (int)out_size) ? -1 : 0;
+}
+
+int rt_lan_session_stage_root(const char *mod_root, const rt_lan_manifest *m, char *out, size_t out_size) {
+    if (!mod_root || !*mod_root || !m || !out || !out_size) return -1;
+    char id[17];
+    if (rt_lan_manifest_id(m, id) < 0) return -1;
+    int n = snprintf(out, out_size, "%s/%s/%s", mod_root, RT_LAN_SESSIONS_DIR, id);
+    return (n < 0 || n >= (int)out_size) ? -1 : 0;
+}
+
 int rt_lan_manifest_add_file(rt_lan_manifest *m, const char *relpath, const char *source_path,
                              const rt_lan_limits *limits, char *err, size_t errsize) {
     rt_lan_limits l = effective_limits(limits);
@@ -1789,7 +1837,8 @@ int rt_lan_read_sidecar_text(const char *root, const char *dir, const char *name
     return 1;
 }
 
-static void remove_tree(const char *path) {
+void rt_lan_remove_tree(const char *path) {
+    if (!path || !*path) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (S_ISDIR(st.st_mode)) {
@@ -1800,7 +1849,7 @@ static void remove_tree(const char *path) {
                 if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
                 char child[PATH_MAX];
                 if (snprintf(child, sizeof(child), "%s/%s", path, ent->d_name) < (int)sizeof(child))
-                    remove_tree(child);
+                    rt_lan_remove_tree(child);
             }
             closedir(d);
         }
@@ -2110,7 +2159,7 @@ int rt_lan_client_sync(const char *host, int port, const char *root, const rt_la
             free(installed);
         }
     }
-    remove_tree(staging);
+    rt_lan_remove_tree(staging);
     free(skip);
 
     if (result == 0) {
