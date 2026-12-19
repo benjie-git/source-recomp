@@ -146,6 +146,8 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, copy) NSString *publishedHostName;
 @property (nonatomic, copy) NSString *pairingCode;
 @property (nonatomic, copy) NSString *hostLocalIP;
+@property (nonatomic, copy) NSString *hostOverlayRoot;
+@property (nonatomic, copy) NSString *hostStageDir;
 @property (nonatomic) BOOL hostedMapStarted;
 @property (nonatomic) BOOL hostSessionActive;
 @property (nonatomic) BOOL hostConnectedOnce;
@@ -769,12 +771,15 @@ static NSString *size_text(uint64_t bytes) {
     return [NSString stringWithFormat:@"%s/%s", user, game->profile->mod];
 }
 
-- (NSString *)hostReceivedRoot {
-    NSString *modRoot = [self hostModRoot];
-    if (!modRoot.length) return @"";
-    char received[PATH_MAX];
-    if (rt_lan_overlay_root(modRoot.UTF8String, received, sizeof(received)) < 0) return @"";
-    return [NSString stringWithUTF8String:received];
+- (NSString *)receivedPackRootForSourcePath:(const char *)sourcePath {
+    if (!sourcePath || !*sourcePath) return nil;
+    char pack[PATH_MAX];
+    snprintf(pack, sizeof(pack), "%s", sourcePath);
+    char *slash = strrchr(pack, '/');
+    if (slash) *slash = 0;
+    slash = strrchr(pack, '/');
+    if (slash && !strcmp(slash, "/maps")) *slash = 0;
+    return pack[0] ? [NSString stringWithUTF8String:pack] : nil;
 }
 
 - (BOOL)hostBuiltinTab {
@@ -1013,10 +1018,12 @@ static NSString *size_text(uint64_t bytes) {
     NSString *mapName = [NSString stringWithUTF8String:selected[0].name];
     NSString *hostMapName = [NSString stringWithUTF8String:host_map_name];
     NSString *mapDisplay = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
-    BOOL builtin = selected[0].source == RT_LAN_MAP_BUILTIN;
+    rt_lan_map_source primarySource = selected[0].source;
+    BOOL builtin = primarySource == RT_LAN_MAP_BUILTIN;
+    NSString *receivedPackRoot = primarySource == RT_LAN_MAP_RECEIVED
+        ? [self receivedPackRootForSourcePath:selected[0].source_path] : nil;
     NSString *modRoot = [self hostModRoot];
-    NSString *receivedRoot = [self hostReceivedRoot];
-    if (!modRoot.length || !receivedRoot.length) {
+    if (!modRoot.length) {
         free(selected);
         self.hostStatusLabel.text = @"Cannot host: user data folder unavailable.";
         [self updateHostSummary];
@@ -1031,31 +1038,41 @@ static NSString *size_text(uint64_t bytes) {
     char mapArg[128];
     snprintf(mapArg, sizeof(mapArg), "%s", mapDisplay.UTF8String);
 
-    // Hash/build manifest, stage cache maps into the overlay and start the
-    // HTTP server off the guest lock: hashing a Workshop map can take time.
+    // Hash/build manifest, stage external maps into an isolated session dir
+    // and start the HTTP server off the guest lock.
     unsigned saved = rt_guest_suspend();
     int rc = rt_lan_library_build_manifest(&_library, selected, count, hostName.UTF8String,
                                            "hosting", mapArg, RT_LAN_UDP_PORT_DEFAULT,
                                            &limits, &manifest, err, sizeof(err));
-    if (rc == 0)
-        rc = rt_lan_library_stage_manifest(receivedRoot.UTF8String, &manifest, err, sizeof(err));
+    NSString *overlayRoot = nil;
+    NSString *stageDir = nil;
+    NSString *serverRoot = modRoot;
     if (rc == 0) {
-        for (size_t i = 0; i < count; ++i) {
-            if (selected[i].source == RT_LAN_MAP_BUILTIN) continue;
-            char host_map[128];
-            rt_lan_library_host_map_name(&selected[i], host_map, sizeof(host_map));
-            char sidecar_err[256] = "";
-            const char *sidecar_pack = selected[i].workshop_id[0] ? selected[i].workshop_id : selected[i].pack;
-            if (selected[i].pack[0] && strcmp(selected[i].pack, "local") != 0)
-                rt_lan_library_set_map_pack(receivedRoot.UTF8String, host_map, sidecar_pack,
-                                            sidecar_err, sizeof(sidecar_err));
-            if (selected[i].title[0])
-                rt_lan_library_set_map_title(receivedRoot.UTF8String, host_map, selected[i].title,
-                                             sidecar_err, sizeof(sidecar_err));
+        if (primarySource == RT_LAN_MAP_RECEIVED) {
+            overlayRoot = receivedPackRoot;
+            serverRoot = overlayRoot ?: modRoot;
+        } else if (primarySource == RT_LAN_MAP_STEAM_WORKSHOP ||
+                   primarySource == RT_LAN_MAP_WORKSHOP_CACHE) {
+            char stage[PATH_MAX];
+            if (rt_lan_session_stage_root(modRoot.UTF8String, &manifest, stage, sizeof(stage)) < 0) {
+                snprintf(err, sizeof(err), "Cannot build session staging path.");
+                rc = -1;
+            } else {
+                rt_lan_remove_tree(stage);
+                rc = rt_lan_library_stage_manifest(stage, &manifest, err, sizeof(err));
+                if (rc < 0) {
+                    rt_lan_remove_tree(stage);
+                } else {
+                    stageDir = [NSString stringWithUTF8String:stage];
+                    overlayRoot = stageDir;
+                    serverRoot = stageDir;
+                }
+            }
         }
     }
     char ip[64] = "0.0.0.0";
     if (rt_lan_local_ip(ip, sizeof(ip)) < 0 || !strcmp(ip, "0.0.0.0")) {
+        if (stageDir.length) rt_lan_remove_tree(stageDir.UTF8String);
         rt_guest_resume(saved);
         rt_lan_manifest_free(&manifest);
         free(selected);
@@ -1069,10 +1086,10 @@ static NSString *size_text(uint64_t bytes) {
     self.pairingCode = [NSString stringWithUTF8String:codebuf];
     rt_lan_server *server = NULL;
     if (rc == 0) {
-        if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, RT_LAN_HTTP_PORT_DEFAULT, receivedRoot.UTF8String,
+        if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, RT_LAN_HTTP_PORT_DEFAULT, serverRoot.UTF8String,
                                 &limits, err, sizeof(err)) < 0) {
             server = NULL;
-            if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, 0, receivedRoot.UTF8String,
+            if (rt_lan_server_start(&server, self.hostLocalIP.UTF8String, 0, serverRoot.UTF8String,
                                     &limits, err, sizeof(err)) < 0)
                 server = NULL;
         }
@@ -1088,12 +1105,15 @@ static NSString *size_text(uint64_t bytes) {
     rt_guest_resume(saved);
     free(selected);
     if (rc < 0 || !server) {
+        if (stageDir.length) rt_lan_remove_tree(stageDir.UTF8String);
         rt_lan_manifest_free(&manifest);
         NSLog(@"[lan] cannot host Workshop map: %s", err);
         self.hostStatusLabel.text = [NSString stringWithFormat:@"Cannot host map: %s", err];
         [self updateHostSummary];
         return;
     }
+    self.hostOverlayRoot = overlayRoot;
+    self.hostStageDir = stageDir;
     self.server = server;
     self.httpPort = rt_lan_server_port(server);
     rt_lan_manifest_free(&_manifest);
@@ -1150,10 +1170,9 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)startHostedMap {
     if (!self.hosting || !self.pendingMapName.length) return;
-    BOOL needsOverlay = !self.pendingMapIsBuiltin;
+    BOOL needsOverlay = self.hostOverlayRoot.length > 0;
     if (needsOverlay) {
-        NSString *receivedRoot = [self hostReceivedRoot];
-        if (!receivedRoot.length || rt_lan_overlay_session_begin(receivedRoot.UTF8String) < 0) {
+        if (rt_lan_overlay_session_begin(self.hostOverlayRoot.UTF8String) < 0) {
             self.hostStatusLabel.text = @"Cannot activate the LAN map folder.";
             return;
         }
@@ -1281,7 +1300,14 @@ static NSString *size_text(uint64_t bytes) {
         self.hostConnectedOnce = NO;
     }
     // Keep the overlay while the restore could not be queued: Stop retries it.
-    if (restore_ok || !hadSession) rt_lan_overlay_session_end();
+    if (restore_ok || !hadSession) {
+        rt_lan_overlay_session_end();
+        if (self.hostStageDir.length) {
+            rt_lan_remove_tree(self.hostStageDir.UTF8String);
+            self.hostStageDir = nil;
+        }
+        self.hostOverlayRoot = nil;
+    }
     self.hostStatusLabel.text = restore_ok
         ? @"Not hosting."
         : @"Not hosting. Could not queue the console restore (queue full); stop again to retry.";
@@ -1774,10 +1800,8 @@ static int host_udp_ready(const char *host, int port) {
 
     const rt_game_profile *profile = rt_ios_current_game()->profile;
     char modRoot[PATH_MAX] = "";
-    char receivedRoot[PATH_MAX] = "";
     const char *user = rt_user_root();
     if (user && *user) snprintf(modRoot, sizeof(modRoot), "%s/%s", user, profile->mod);
-    if (modRoot[0] && rt_lan_overlay_root(modRoot, receivedRoot, sizeof(receivedRoot)) < 0) receivedRoot[0] = 0;
     NSString *host = [entry.address copy];
     int port = entry.port;
     BOOL builtinHost = entry.builtinHost;
@@ -1786,7 +1810,6 @@ static int host_udp_ready(const char *host, int port) {
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
     NSString *modRootString = [NSString stringWithUTF8String:modRoot];
-    NSString *receivedRootString = receivedRoot[0] ? [NSString stringWithUTF8String:receivedRoot] : @"";
     __weak P2LanOverlayView *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         P2LanOverlayView *strong = weakSelf;
@@ -1802,6 +1825,7 @@ static int host_udp_ready(const char *host, int port) {
         char err[256] = "";
         int rc = 0;
         int udpPort = udpHint > 0 ? udpHint : RT_LAN_UDP_PORT_DEFAULT;
+        NSString *packRoot = nil;
         if (builtinHost) {
             // Built-in host: no files to transfer, but the host still needs
             // /v1/done before it starts the map.
@@ -1819,17 +1843,20 @@ static int host_udp_ready(const char *host, int port) {
                                           &fresh, &opt, err, sizeof(err));
             if (fresh.udp_port > 0) udpPort = fresh.udp_port;
             if (rc == 0) {
+                char pack[PATH_MAX] = "";
+                if (modRootString.length && rt_lan_received_pack_root(modRootString.UTF8String, &fresh, pack, sizeof(pack)) == 0)
+                    packRoot = [NSString stringWithUTF8String:pack];
                 char reuse_err[256] = "";
-                if (receivedRootString.length) {
+                if (packRoot.length) {
                     rt_lan_library_reuse_existing_map_into(modRootString.UTF8String,
-                                                           receivedRootString.UTF8String,
+                                                           packRoot.UTF8String,
                                                            &fresh, reuse_err, sizeof(reuse_err));
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (atomic_load(&strong->_joining)) strong.statusLabel.text = @"Comparing files…";
                 });
-                if (receivedRootString.length) {
-                    rc = rt_lan_client_sync(host.UTF8String, port, receivedRootString.UTF8String, &fresh, &limits,
+                if (packRoot.length) {
+                    rc = rt_lan_client_sync(host.UTF8String, port, packRoot.UTF8String, &fresh, &limits,
                                             &opt, err, sizeof(err));
                 } else {
                     snprintf(err, sizeof(err), "user data folder unavailable");
@@ -1881,7 +1908,7 @@ static int host_udp_ready(const char *host, int port) {
                     [v hostRefreshTapped:nil];
                 }
                 [v finishJoinToHost:host port:udpPort pairing:pairing generation:generation
-                      needDisconnect:needDisconnect needsOverlay:!builtinHost];
+                      needDisconnect:needDisconnect overlayRoot:builtinHost ? nil : packRoot];
             } else {
                 v.progressView.hidden = YES;
                 NSString *failedPrefix = builtinHost ? @"Join failed" : @"Download failed";
@@ -1895,16 +1922,16 @@ static int host_udp_ready(const char *host, int port) {
     });
 }
 
-- (BOOL)activateJoinOverlay {
-    NSString *receivedRoot = [self hostReceivedRoot];
-    if (!receivedRoot.length || rt_lan_overlay_session_begin(receivedRoot.UTF8String) < 0) {
+- (BOOL)activateJoinOverlay:(NSString *)overlayRoot {
+    if (!overlayRoot.length || rt_lan_overlay_session_begin(overlayRoot.UTF8String) < 0) {
         self.statusLabel.text = @"Could not activate the LAN map folder.";
         return NO;
     }
     return YES;
 }
 
-- (void)finishJoinToHost:(NSString *)host port:(int)port pairing:(NSString *)pairing generation:(NSUInteger)generation needDisconnect:(BOOL)needDisconnect needsOverlay:(BOOL)needsOverlay {
+- (void)finishJoinToHost:(NSString *)host port:(int)port pairing:(NSString *)pairing generation:(NSUInteger)generation needDisconnect:(BOOL)needDisconnect overlayRoot:(NSString *)overlayRoot {
+    BOOL needsOverlay = overlayRoot.length > 0;
     NSString *connectAddress = port > 0 ? [NSString stringWithFormat:@"%@:%d", host, port] : [host copy];
     // Queue engine commands; game_state.c drains them with the guest lock on
     // the main thread. Only disconnect when actually in a game: running
@@ -1919,14 +1946,14 @@ static int host_udp_ready(const char *host, int port) {
                        dispatch_get_main_queue(), ^{
             P2LanOverlayView *strong = weakSelf;
             if (!strong || strong.joinGeneration != generation) return;
-            if (needsOverlay && ![strong activateJoinOverlay]) return;
+            if (needsOverlay && ![strong activateJoinOverlay:overlayRoot]) return;
             if (![strong queueConsoleCommand:"connect" arg:connectAddress.UTF8String]) {
                 if (needsOverlay) rt_lan_overlay_session_end();
                 strong.statusLabel.text = @"Could not queue connect (console queue full).";
             }
         });
     } else {
-        if (needsOverlay && ![self activateJoinOverlay]) return;
+        if (needsOverlay && ![self activateJoinOverlay:overlayRoot]) return;
         BOOL ok = YES;
         ok &= [self queueConsoleCommand:"connect" arg:connectAddress.UTF8String];
         if (!ok) {

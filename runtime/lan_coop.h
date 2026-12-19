@@ -16,9 +16,12 @@
 #define RT_LAN_DEFAULT_MAX_FILE (1024ull * 1024ull * 1024ull)
 #define RT_LAN_DEFAULT_MAX_TOTAL (4ull * 1024ull * 1024ull * 1024ull)
 
-// Received/staged LAN map files live in a dedicated overlay under the normal
-// user mod root; runtime/paths.c exposes it only while a LAN session is active.
+// Received LAN map packs live in per-manifest subdirectories under
+// <mod_root>/lan_coop/received/<pack-id>; ephemeral host-staged external
+// Workshop files live under <mod_root>/lan_coop/sessions/<pack-id>.
+// runtime/paths.c exposes only the active session's directory during LAN play.
 #define RT_LAN_OVERLAY_DIR "lan_coop/received"
+#define RT_LAN_SESSIONS_DIR "lan_coop/sessions"
 int rt_lan_overlay_root(const char *mod_root, char *out, size_t out_size);
 
 typedef struct {
@@ -59,6 +62,12 @@ typedef struct {
 void rt_lan_manifest_init(rt_lan_manifest *m);
 void rt_lan_manifest_free(rt_lan_manifest *m);
 int rt_lan_copy_manifest(rt_lan_manifest *dst, const rt_lan_manifest *src);
+// Deterministic 16-hex-char identifier derived from the manifest's sorted
+// (path, sha256) entries so each host/version gets an isolated overlay folder.
+int rt_lan_manifest_id(const rt_lan_manifest *m, char out[17]);
+int rt_lan_received_pack_root(const char *mod_root, const rt_lan_manifest *m, char *out, size_t out_size);
+int rt_lan_session_stage_root(const char *mod_root, const rt_lan_manifest *m, char *out, size_t out_size);
+void rt_lan_remove_tree(const char *path);
 
 // Hashing / manifest building.
 void rt_lan_sha256_bytes(const void *data, size_t len, char out_hex[65]);

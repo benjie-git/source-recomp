@@ -421,23 +421,31 @@ RT_CHECK(lan_library_downloaded_workshop_map) {
 }
 
 RT_CHECK(lan_library_received_overlay_scan) {
-    char root[1024], mod_root[1200], received[1300], p[1400];
+    char root[1024], mod_root[1200], received[1300], pack_dir[1350], p[1450];
     tmp_root(root, sizeof(root));
     snprintf(mod_root, sizeof(mod_root), "%s/userdata/portal2", root);
     char err[256] = "";
     assert(rt_lan_overlay_root(mod_root, received, sizeof(received)) == 0);
-    snprintf(p, sizeof(p), "%s/maps/mp_coop_recv.bsp", received);
+    snprintf(pack_dir, sizeof(pack_dir), "%s/pack_alpha", received);
+    snprintf(p, sizeof(p), "%s/maps/mp_coop_recv.bsp", pack_dir);
     write_bsp(p, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
-    snprintf(p, sizeof(p), "%s/materials/recv/wall.vmt", received); write_file(p, "recvwall", 8);
-    snprintf(p, sizeof(p), "%s/lan_coop/mp_coop_recv.coop", received); write_file(p, "1\n", 2);
-    snprintf(p, sizeof(p), "%s/lan_packs/mp_coop_recv.pack", received); write_file(p, "292066663\n", 10);
-    snprintf(p, sizeof(p), "%s/lan_titles/mp_coop_recv.title", received); write_file(p, "Received Map\n", 13);
+    snprintf(p, sizeof(p), "%s/materials/recv/wall.vmt", pack_dir); write_file(p, "recvwall", 8);
+    snprintf(p, sizeof(p), "%s/lan_coop/mp_coop_recv.coop", pack_dir); write_file(p, "1\n", 2);
+    snprintf(p, sizeof(p), "%s/lan_packs/mp_coop_recv.pack", pack_dir); write_file(p, "292066663\n", 10);
+    snprintf(p, sizeof(p), "%s/lan_titles/mp_coop_recv.title", pack_dir); write_file(p, "Received Map\n", 13);
+
+    // A second pack with its own script must not leak into pack_alpha's manifest.
+    char other_pack[1350];
+    snprintf(other_pack, sizeof(other_pack), "%s/pack_beta", received);
+    snprintf(p, sizeof(p), "%s/maps/mp_coop_other.bsp", other_pack);
+    write_bsp(p, "{\n\"classname\" \"info_coop_spawn\"\n}\n");
+    snprintf(p, sizeof(p), "%s/scripts/vscripts/mapspawn.nut", other_pack); write_file(p, "beta()", 6);
 
     rt_lan_library lib;
     rt_lan_scan_options opt = { .mod_root = mod_root, .workshop_root = NULL, .show_all = 0 };
     assert(rt_lan_library_scan(&lib, &opt, err, sizeof(err)) == 0);
     const rt_lan_map *m = find_map(&lib, "maps/mp_coop_recv.bsp");
-    assert(lib.count == 1 && m && m->source == RT_LAN_MAP_RECEIVED && m->co_op);
+    assert(lib.count == 2 && m && m->source == RT_LAN_MAP_RECEIVED && m->co_op);
     assert(m->size > 0);
     assert(!strcmp(m->title, "Received Map") && !strcmp(m->pack, "292066663"));
     assert(!strcmp(m->workshop_id, "292066663"));
@@ -451,23 +459,24 @@ RT_CHECK(lan_library_received_overlay_scan) {
     assert(manifest.total_bytes > 0);
     assert(manifest_has(&manifest, "maps/mp_coop_recv.bsp"));
     assert(manifest_has(&manifest, "materials/recv/wall.vmt"));
-    // Round-trip the received map to a second client overlay, then scan it
-    // immediately (Refresh must see a just-downloaded map without a restart).
+    assert(!manifest_has(&manifest, "scripts/vscripts/mapspawn.nut"));
+    // Round-trip the received map to a second client's per-manifest pack dir,
+    // then scan it immediately (Refresh must see a just-downloaded map).
     rt_lan_server *server = NULL;
     char serr[256] = "";
-    assert(rt_lan_server_start(&server, "127.0.0.1", 0, received, &limits, serr, sizeof(serr)) == 0);
+    assert(rt_lan_server_start(&server, "127.0.0.1", 0, pack_dir, &limits, serr, sizeof(serr)) == 0);
     assert(rt_lan_server_set_pairing_code(server, "135790", serr, sizeof(serr)) == 0);
     assert(rt_lan_server_set_manifest(server, &manifest, serr, sizeof(serr)) == 0);
-    char client_root[1024], client_mod[1200], client_received[1300];
+    char client_root[1024], client_mod[1200], client_pack[1350];
     snprintf(client_root, sizeof(client_root), "%s/client", root);
     assert(!mkdir(client_root, 0755));
     snprintf(client_mod, sizeof(client_mod), "%s/portal2", client_root);
     assert(!mkdir(client_mod, 0755));
-    assert(rt_lan_overlay_root(client_mod, client_received, sizeof(client_received)) == 0);
+    assert(rt_lan_received_pack_root(client_mod, &manifest, client_pack, sizeof(client_pack)) == 0);
     rt_lan_client_options client_opt;
     rt_lan_client_options_default(&client_opt);
     snprintf(client_opt.pairing_code, sizeof(client_opt.pairing_code), "135790");
-    assert(rt_lan_client_sync("127.0.0.1", rt_lan_server_port(server), client_received, &manifest,
+    assert(rt_lan_client_sync("127.0.0.1", rt_lan_server_port(server), client_pack, &manifest,
                               &limits, &client_opt, serr, sizeof(serr)) == 0);
     rt_lan_server_stop(server);
     rt_lan_library client_lib;
@@ -480,6 +489,24 @@ RT_CHECK(lan_library_received_overlay_scan) {
     rt_lan_library_free(&client_lib);
     rt_lan_manifest_free(&manifest);
     rt_lan_library_free(&lib);
+
+    // Two different manifests with conflicting content at the same path get
+    // distinct pack roots and never collide.
+    char host_a[1200], host_b[1200], pack_a[1350], pack_b[1350];
+    snprintf(host_a, sizeof(host_a), "%s/host_a", root);
+    snprintf(host_b, sizeof(host_b), "%s/host_b", root);
+    snprintf(p, sizeof(p), "%s/scripts/vscripts/mapspawn.nut", host_a); write_file(p, "hostA()", 7);
+    snprintf(p, sizeof(p), "%s/scripts/vscripts/mapspawn.nut", host_b); write_file(p, "hostB()", 7);
+    rt_lan_manifest ma, mb;
+    rt_lan_manifest_init(&ma); rt_lan_manifest_init(&mb);
+    snprintf(p, sizeof(p), "%s/scripts/vscripts/mapspawn.nut", host_a);
+    assert(rt_lan_manifest_add_file(&ma, "scripts/vscripts/mapspawn.nut", p, &limits, err, sizeof(err)) == 0);
+    snprintf(p, sizeof(p), "%s/scripts/vscripts/mapspawn.nut", host_b);
+    assert(rt_lan_manifest_add_file(&mb, "scripts/vscripts/mapspawn.nut", p, &limits, err, sizeof(err)) == 0);
+    assert(rt_lan_received_pack_root(client_mod, &ma, pack_a, sizeof(pack_a)) == 0);
+    assert(rt_lan_received_pack_root(client_mod, &mb, pack_b, sizeof(pack_b)) == 0);
+    assert(strcmp(pack_a, pack_b) != 0);
+    rt_lan_manifest_free(&ma); rt_lan_manifest_free(&mb);
 
     // Reuse into the LAN overlay: a map already present in the normal user
     // overlay is linked into the dedicated folder, not downloaded again.

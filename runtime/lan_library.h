@@ -9,7 +9,7 @@ typedef enum {
     RT_LAN_MAP_WORKSHOP_CACHE = 1, // <mod_root>/maps/workshop/<id>/<name>.bsp
     RT_LAN_MAP_STEAM_WORKSHOP = 2, // Steam workshop/content/620/<id>/maps/<name>.bsp
     RT_LAN_MAP_BUILTIN = 3,        // portal2/maps/mp_coop_*.bsp inside the game VPKs
-    RT_LAN_MAP_RECEIVED = 4,       // <mod_root>/lan_coop/received/maps/<name>.bsp
+    RT_LAN_MAP_RECEIVED = 4,       // <mod_root>/lan_coop/received/<pack-id>/maps/<name>.bsp
 } rt_lan_map_source;
 
 typedef struct {
