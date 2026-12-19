@@ -84,8 +84,7 @@ data)
   # Portal 2's real Windows client.dll lives in the Mac user overlay (the build
   # never writes into GAME_ROOT, which may be a shared Steam install): send it
   # to the same overlay path on the device for the LAN signon CRC check.
-  if [ "$MOD" = portal2 ] && [ -n "${USER_DIR:-}" ] && [ -s "$USER_DIR/portal2/bin/client.dll" ] \
-      && ! grep -q "source-recomp client.dll crc placeholder" "$USER_DIR/portal2/bin/client.dll" 2>/dev/null; then
+  if [ "$MOD" = portal2 ] && [ -n "${USER_DIR:-}" ] && [ -s "$USER_DIR/portal2/bin/client.dll" ]; then
     copy_to "$APP_ID" "$USER_DIR/portal2/bin" "Documents/portal2-userdata/portal2/bin"
   fi
   mark_data complete

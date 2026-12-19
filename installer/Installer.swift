@@ -78,9 +78,6 @@ struct Game: Identifiable, Equatable {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &dir), !dir.boolValue,
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = (attrs[.size] as? NSNumber)?.intValue, size > 0 else { return false }
-        // Earlier builds wrote a 43-byte placeholder; it does not count.
-        if size < 1024, let data = FileManager.default.contents(atPath: url.path),
-           String(decoding: data, as: UTF8.self) == "source-recomp client.dll crc placeholder\n" { return false }
         return true
     }
     func hasWindowsClient(in gameDir: URL?) -> Bool {

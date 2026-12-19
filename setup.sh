@@ -224,9 +224,9 @@ portal2_data_ready() {
     local item="$1/portal2_dlc2/scripts/editoritems.txt"
     [ -f "$1/portal2/pak01_dir.vpk" ] && [ -d "$1/platform" ] && [ -f "$item" ] && [ -r "$item" ] && [ -s "$item" ]
 }
-has_real_client_dll() {  # folder -> 0 when it has a non-placeholder portal2/bin/client.dll
+has_real_client_dll() {  # folder -> 0 when it has a real portal2/bin/client.dll
     local file="$1/portal2/bin/client.dll"
-    [ -n "$1" ] && [ -s "$file" ] && ! grep -q "source-recomp client.dll crc placeholder" "$file" 2>/dev/null
+    [ -n "$1" ] && [ -s "$file" ]
 }
 
 # Portal Stories: Mel's gameinfo.txt also mounts portal2/, portal2_dlc2/ and
