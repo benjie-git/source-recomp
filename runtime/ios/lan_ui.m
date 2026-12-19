@@ -20,14 +20,13 @@
 #include "game_ios.h"
 #include "lan_coop.h"
 #include "lan_library.h"
+#include "lan_session.h"
 #include "lan_ui.h"
 
 extern const char *rt_user_root(void);
 extern int rt_client_dll_present(void);
 extern unsigned rt_guest_suspend(void);
 extern void rt_guest_resume(unsigned saved);
-extern int rt_paths_lan_overlay_activate(const char *root);
-extern int rt_paths_lan_overlay_deactivate(void);
 int rt_ios_game_ui_visible(void);
 int rt_ios_app_state(void);
 
@@ -148,6 +147,14 @@ static NSString *size_text(uint64_t bytes) {
 @property (nonatomic, copy) NSString *pairingCode;
 @property (nonatomic, copy) NSString *hostLocalIP;
 @property (nonatomic) BOOL hostedMapStarted;
+@property (nonatomic) BOOL hostSessionActive;
+@property (nonatomic) BOOL hostConnectedOnce;
+@property (nonatomic) BOOL hostDisconnectEnded;
+// A join's connect command is queued right before the panel hides; keep the
+// overlay session alive while the engine connects (panel close must not end
+// it), and drop the guard once connected or after the pending timeout.
+@property (nonatomic) BOOL joinConnectPending;
+@property (nonatomic) double joinConnectDeadline;
 @property (nonatomic) NSUInteger joinGeneration;
 @property (nonatomic) rt_lan_server *server;
 @property (nonatomic) rt_lan_manifest manifest;
@@ -600,6 +607,22 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)tick {
     if (![NSThread isMainThread]) return;
+    if (self.joinConnectPending) {
+        if (rt_lan_connection_state() == 1 ||
+            NSDate.date.timeIntervalSinceReferenceDate > self.joinConnectDeadline)
+            self.joinConnectPending = NO;
+    }
+    if (self.hostSessionActive && self.hostedMapStarted) {
+        int connection = rt_lan_connection_state();
+        if (connection > 0) self.hostConnectedOnce = YES;
+        // Wait for the overlay session's disconnect grace before stopping: it
+        // keeps the received map readable while the engine tears down.
+        else if (connection == 0 && self.hostConnectedOnce && !rt_lan_overlay_session_active()) {
+            self.hostDisconnectEnded = YES;
+            [self stopHosting];
+            return;
+        }
+    }
     if (self.hosting && self.server && rt_lan_server_done(self.server)) {
         if (self.waitingForClient) {
             self.waitingForClient = NO;
@@ -615,7 +638,9 @@ static NSString *size_text(uint64_t bytes) {
     // Keep the panel reachable while hosting even if the Settings switch is
     // turned off so Stop hosting is never lost.
     if (!enabled && !self.hosting && self.panelOpen && !atomic_load(&_joining)) [self hidePanel];
-    BOOL ui = enabled && rt_ios_game_ui_visible() != 0 && !rt_ios_app_state();
+    BOOL ui = enabled && rt_ios_game_ui_visible() != 0 && !rt_ios_app_state() &&
+              rt_lan_connection_state() != 1 && !rt_lan_overlay_session_active() &&
+              !self.hostedMapStarted;
     self.overlayButton.hidden = (!ui && !self.hosting) || self.panelOpen;
     self.hidden = !self.panelOpen && self.overlayButton.hidden;
 }
@@ -672,6 +697,7 @@ static NSString *size_text(uint64_t bytes) {
 
 - (void)hidePanel {
     if (!self.panelOpen) return;
+    [self endAbandonedOverlaySession];
     if (self.hosting) [self stopHosting];
     self.panelOpen = NO;
     atomic_store(&lan_panel_open, 0);
@@ -681,6 +707,15 @@ static NSString *size_text(uint64_t bytes) {
     self.progressView.progress = 0;
     self.progressView.hidden = YES;
     [self stopBrowsing];
+}
+
+// Closing or hiding the LAN panel ends a leftover overlay (a failed or
+// abandoned attempt), but never one still connecting or in a live session:
+// the join flow itself hides the panel while the engine connects.
+- (void)endAbandonedOverlaySession {
+    if (self.hosting || self.hostSessionActive || self.joinConnectPending) return;
+    if (rt_lan_connection_state() == 1) return;
+    rt_lan_overlay_session_end();
 }
 
 - (void)showHostPanel:(BOOL)showHost {
@@ -815,8 +850,7 @@ static NSString *size_text(uint64_t bytes) {
             src = "Workshop";
         NSString *detail = m->source == RT_LAN_MAP_BUILTIN
             ? [NSString stringWithFormat:@"%s", src]
-            : [NSString stringWithFormat:@"%s · %@ · %s", src, size_text(m->size),
-               m->pack[0] ? m->pack : "local"];
+            : [NSString stringWithFormat:@"%s · %@", src, size_text(m->size)];
         NSString *title = [NSString stringWithFormat:@"%@\n    %@", display, detail];
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         [b setTitle:title forState:UIControlStateNormal];
@@ -855,10 +889,10 @@ static NSString *size_text(uint64_t bytes) {
     }
     self.hostSummaryLabel.text = [NSString stringWithFormat:@"Offered: %zu maps, %@",
                                    selected, size_text(bytes)];
-    BOOL canHost = selected > 0 && !self.hosting;
+    BOOL canHost = selected > 0 && !self.hosting && !self.hostSessionActive;
     self.hostButton.enabled = canHost;
     self.hostButton.hidden = self.hosting;
-    self.stopHostButton.hidden = !self.hosting;
+    self.stopHostButton.hidden = !(self.hosting || self.hostSessionActive);
     BOOL hosting = self.hosting != NO;
     self.hostTopRow.hidden = hosting;
     self.hostListScroll.hidden = hosting;
@@ -957,7 +991,11 @@ static NSString *size_text(uint64_t bytes) {
     char mapArg[512];
     snprintf(mapArg, sizeof(mapArg), "%s *mp", mapName.UTF8String);
     ok &= [self queueConsoleCommand:"map" arg:mapArg];
-    if (ok) self.hostedMapStarted = YES;
+    if (ok) {
+        self.hostedMapStarted = YES;
+        self.hostSessionActive = YES;
+        self.hostConnectedOnce = NO;
+    }
     return ok;
 }
 
@@ -1115,15 +1153,22 @@ static NSString *size_text(uint64_t bytes) {
     BOOL needsOverlay = !self.pendingMapIsBuiltin;
     if (needsOverlay) {
         NSString *receivedRoot = [self hostReceivedRoot];
-        if (!receivedRoot.length || rt_paths_lan_overlay_activate(receivedRoot.UTF8String) < 0) {
+        if (!receivedRoot.length || rt_lan_overlay_session_begin(receivedRoot.UTF8String) < 0) {
             self.hostStatusLabel.text = @"Cannot activate the LAN map folder.";
             return;
         }
     } else {
-        rt_paths_lan_overlay_deactivate();
+        rt_lan_overlay_session_end();
     }
     if (![self queueHostMapCommands:self.pendingMapName]) {
-        if (needsOverlay) rt_paths_lan_overlay_deactivate();
+        // Some host cvars may already be queued; restore them right away. If
+        // even the restore cannot be queued, keep the session flags so Stop
+        // retries the restore.
+        if (![self restoreHostCvars]) {
+            self.hostSessionActive = YES;
+            self.hostConnectedOnce = NO;
+        }
+        if (needsOverlay) rt_lan_overlay_session_end();
         self.hostStatusLabel.text = @"Could not queue host console commands (queue full).";
         return;
     }
@@ -1156,7 +1201,6 @@ static NSString *size_text(uint64_t bytes) {
     }
     self.hosting = NO;
     self.waitingForClient = NO;
-    self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
     self.pendingMapIsBuiltin = NO;
@@ -1214,24 +1258,33 @@ static NSString *size_text(uint64_t bytes) {
         self.manifestValid = NO;
     }
     rt_console_cancel_command("map");
-    BOOL wasHosting = self.hosting || self.hostedMapStarted;
+    BOOL hadSession = self.hostSessionActive || self.hostedMapStarted;
     BOOL hadStarted = self.hostedMapStarted;
     BOOL restore_ok = YES;
-    if (wasHosting) {
+    if (hadSession) {
         restore_ok = [self restoreHostCvars];
-        if (hadStarted) restore_ok &= [self queueConsoleCommand:"disconnect" arg:NULL];
+        if (hadStarted && !self.hostDisconnectEnded)
+            restore_ok &= [self queueConsoleCommand:"disconnect" arg:NULL];
     }
+    self.hostDisconnectEnded = NO;
     self.hosting = NO;
     self.waitingForClient = NO;
-    self.hostedMapStarted = NO;
     self.pendingMapName = nil;
     self.pendingMapDisplay = nil;
     self.pendingMapIsBuiltin = NO;
     self.publishedHostName = nil;
     self.pairingCode = nil;
     self.httpPort = 0;
-    if (rt_ios_game_ui_visible()) rt_paths_lan_overlay_deactivate();
-    self.hostStatusLabel.text = restore_ok ? @"Not hosting." : @"Not hosting. Could not queue console restore (queue full).";
+    if (restore_ok) {
+        self.hostSessionActive = NO;
+        self.hostedMapStarted = NO;
+        self.hostConnectedOnce = NO;
+    }
+    // Keep the overlay while the restore could not be queued: Stop retries it.
+    if (restore_ok || !hadSession) rt_lan_overlay_session_end();
+    self.hostStatusLabel.text = restore_ok
+        ? @"Not hosting."
+        : @"Not hosting. Could not queue the console restore (queue full); stop again to retry.";
     [self updateHostSummary];
     [self updateJoinAvailability];
 }
@@ -1630,6 +1683,8 @@ static int address_score(uint32_t ip) {
         ++self.joinGeneration;
         rt_console_cancel_command("connect");
         rt_console_cancel_command("disconnect");
+        self.joinConnectPending = NO;
+        rt_lan_overlay_session_end();
         self.statusLabel.text = @"Cancelling…";
     }
 }
@@ -1697,8 +1752,10 @@ static int host_udp_ready(const char *host, int port) {
 - (void)beginJoin:(P2LanEntry *)entry {
     if (!entry || !entry.infoValid || atomic_load(&_joining)) return;
     if (self.trimmedPairingCode.length != LAN_PAIRING_LENGTH) return;
+    if (self.hosting || self.hostSessionActive) [self stopHosting];
     BOOL needDisconnect = !rt_ios_game_ui_visible();
-    rt_paths_lan_overlay_deactivate();
+    self.joinConnectPending = NO;
+    rt_lan_overlay_session_end();
     atomic_store(&_cancelFlag, 0);
     atomic_store(&_joining, 1);
     NSUInteger generation = ++self.joinGeneration;
@@ -1840,7 +1897,7 @@ static int host_udp_ready(const char *host, int port) {
 
 - (BOOL)activateJoinOverlay {
     NSString *receivedRoot = [self hostReceivedRoot];
-    if (!receivedRoot.length || rt_paths_lan_overlay_activate(receivedRoot.UTF8String) < 0) {
+    if (!receivedRoot.length || rt_lan_overlay_session_begin(receivedRoot.UTF8String) < 0) {
         self.statusLabel.text = @"Could not activate the LAN map folder.";
         return NO;
     }
@@ -1864,7 +1921,7 @@ static int host_udp_ready(const char *host, int port) {
             if (!strong || strong.joinGeneration != generation) return;
             if (needsOverlay && ![strong activateJoinOverlay]) return;
             if (![strong queueConsoleCommand:"connect" arg:connectAddress.UTF8String]) {
-                if (needsOverlay) rt_paths_lan_overlay_deactivate();
+                if (needsOverlay) rt_lan_overlay_session_end();
                 strong.statusLabel.text = @"Could not queue connect (console queue full).";
             }
         });
@@ -1873,13 +1930,19 @@ static int host_udp_ready(const char *host, int port) {
         BOOL ok = YES;
         ok &= [self queueConsoleCommand:"connect" arg:connectAddress.UTF8String];
         if (!ok) {
-            if (needsOverlay) rt_paths_lan_overlay_deactivate();
+            if (needsOverlay) rt_lan_overlay_session_end();
             self.statusLabel.text = @"Could not queue join command (console queue full).";
             return;
         }
     }
     self.pairingField.text = @"";
     [self updateDetail];
+    if (needsOverlay) {
+        // The panel now hides while the engine connects; panel close must not
+        // drop the overlay session before the connection is established.
+        self.joinConnectPending = YES;
+        self.joinConnectDeadline = NSDate.date.timeIntervalSinceReferenceDate + 70.0;
+    }
     [self hidePanel];
 }
 

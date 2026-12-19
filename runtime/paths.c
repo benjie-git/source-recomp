@@ -27,15 +27,7 @@ static int absolute_path(const char *path, char *output);
 static char lan_overlay_root[PATH_MAX];
 static char lan_overlay_mod[64];   // mod folder under user_root ("portal2")
 static _Atomic int lan_overlay_active;
-static int lan_overlay_seen_game;
-static uint64_t lan_overlay_started_ms;
 static pthread_mutex_t lan_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
-#define LAN_OVERLAY_PENDING_MS 60000ull
-static uint64_t overlay_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
-}
 static int lan_overlay_snapshot(char out[PATH_MAX], char mod[64]) {
     if (!lan_overlay_active) return 0;
     int present = 0;
@@ -91,8 +83,6 @@ int rt_paths_lan_overlay_activate(const char *root) {
     snprintf(lan_overlay_root, sizeof(lan_overlay_root), "%s", resolved);
     memcpy(lan_overlay_mod, rel, mod_len);
     lan_overlay_mod[mod_len] = 0;
-    lan_overlay_seen_game = 0;
-    lan_overlay_started_ms = overlay_now_ms();
     lan_overlay_active = 1;
     pthread_mutex_unlock(&lan_overlay_lock);
     generation++;
@@ -104,33 +94,12 @@ int rt_paths_lan_overlay_deactivate(void) {
     lan_overlay_active = 0;
     lan_overlay_root[0] = 0;
     lan_overlay_mod[0] = 0;
-    lan_overlay_seen_game = 0;
-    lan_overlay_started_ms = 0;
     pthread_mutex_unlock(&lan_overlay_lock);
     if (was) generation++;
     return was;
 }
 int rt_paths_lan_overlay_active(void) { return lan_overlay_active; }
 int rt_paths_lan_overlay_root(char out[PATH_MAX]) { return lan_overlay_snapshot(out, NULL); }
-void rt_paths_lan_overlay_poll(int game_ui_visible, uint64_t now_ms) {
-    if (!lan_overlay_active) return;
-    pthread_mutex_lock(&lan_overlay_lock);
-    if (lan_overlay_active) {
-        if (!game_ui_visible) {
-            lan_overlay_seen_game = 1;
-        } else if (lan_overlay_seen_game ||
-                   (now_ms > lan_overlay_started_ms &&
-                    now_ms - lan_overlay_started_ms > LAN_OVERLAY_PENDING_MS)) {
-            lan_overlay_active = 0;
-            lan_overlay_root[0] = 0;
-            lan_overlay_mod[0] = 0;
-            lan_overlay_seen_game = 0;
-            lan_overlay_started_ms = 0;
-            generation++;
-        }
-    }
-    pthread_mutex_unlock(&lan_overlay_lock);
-}
 static int within(const char *path,const char *root) {
     size_t length=strlen(root);
     return length && !strncmp(path,root,length) && (!path[length] || path[length]=='/');
@@ -205,12 +174,9 @@ int rt_paths_case_insensitive(void) { return insensitive[0] && insensitive[1] &&
 const char *rt_user_root(void) { return user_root; }
 const char *rt_game_root(void) { return game_root; }
 const char *rt_linux_root(void) { return linux_root; }
-// Anciennes versions : un fichier factice bin/client.dll dans la copie
-// utilisateur masquerait un vrai client.dll (la surcouche utilisateur est
-// consultée en premier). Le contenu exact est connu : on le retire au
-// démarrage. Le vrai fichier vient du dépôt Steam 624 et est copié dans la
-// surcouche utilisateur à la compilation (tools/client_dll.py), pas dans la
-// copie du jeu qui peut être une installation Steam partagée.
+// Le vrai fichier vient du dépôt Steam 624 et est copié dans la surcouche
+// utilisateur à la compilation (tools/client_dll.py), pas dans la copie du
+// jeu qui peut être une installation Steam partagée.
 static int client_dll_is_real(const char *path) {
     struct stat info;
     return !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0;
@@ -237,7 +203,7 @@ int rt_paths_init(const char *game,const char *linux,const char *user) {
     if(absolute_path(user,user_root))return -1;
     if(mkdir(user_root,0755) && errno!=EEXIST)return -1;
     pthread_mutex_lock(&lan_overlay_lock);
-    lan_overlay_active=0; lan_overlay_root[0]=0; lan_overlay_mod[0]=0; lan_overlay_seen_game=0; lan_overlay_started_ms=0;
+    lan_overlay_active=0; lan_overlay_root[0]=0; lan_overlay_mod[0]=0;
     pthread_mutex_unlock(&lan_overlay_lock);
     const char *roots[3]={game_root,linux_root,user_root};
     for(int i=0;i<3;++i)insensitive[i]=pathconf(roots[i],_PC_CASE_SENSITIVE)==0;

@@ -25,6 +25,7 @@
 #include <string.h>
 #include "console.h"
 #include "game_ios.h"
+#include "lan_session.h"
 #include "modules.h"
 #include "posix.h"
 #include "rt.h"
@@ -153,6 +154,7 @@ void rt_ios_game_state_poll(void) {
         if (engine_vgui) rt_ios_log("[ios] état du jeu : IEngineVGui à %#x\n", engine_vgui);
         if (!engine_vgui) return;
     }
+    rt_lan_connection_poll(c);
     uint32_t method = R32(R32(engine_vgui) + 3 * 4);
     int visible = (rt_invoke(c, method, &engine_vgui, 1) & 0xff) != 0;
     if (visible != ui_visible) rt_ios_log("[ios] interface du jeu %s\n", visible ? "affichée" : "masquée");
@@ -161,7 +163,6 @@ void rt_ios_game_state_poll(void) {
     // déplacement de souris le ramène en mode souris (runtime/sdl_input.c).
     if (visible && !ui_visible) rt_input_nudge_mouse();
     ui_visible = visible;
-    rt_paths_lan_overlay_poll(visible, now);
     if (linear_wanted || saved_response[0]) update_move_response(c);
     autoexec(c);
 }

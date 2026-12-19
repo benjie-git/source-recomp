@@ -87,4 +87,3 @@ int rt_paths_lan_overlay_deactivate(void);
 int rt_paths_lan_overlay_active(void);
 int rt_paths_lan_overlay_root(char out[PATH_MAX]);
 int rt_paths_lan_overlay_path(const char *relative, char out[PATH_MAX]);
-void rt_paths_lan_overlay_poll(int game_ui_visible, uint64_t now_ms);

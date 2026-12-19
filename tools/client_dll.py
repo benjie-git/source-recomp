@@ -9,9 +9,7 @@ copied to ``<user_dir>/portal2/bin/client.dll`` at build time, never into
 mainline Steam host (two recompiled copies then agree as well).
 
 The file is optional: single-player works without it. Build tools only warn
-when it is missing; the LAN panel explains how to add it. Earlier builds wrote
-a placeholder with a fixed CRC into the user overlay; any copy with that exact
-content is removed.
+when it is missing; the LAN panel explains how to add it.
 """
 import sys
 from pathlib import Path

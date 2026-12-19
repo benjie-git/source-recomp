@@ -247,9 +247,9 @@ free Apple developer accounts cannot sign: it would need a paid account.
 - `windows_root` is Portal 2's optional Windows-binaries depot (Steam depot
   624, `download_depot 620 624`). The build tools copy its real
   `portal2/bin/client.dll` into the user data (`<user_dir>/portal2/bin/client.dll`,
-  never `game_root`, which may be a shared Steam install) and delete the
-  placeholder earlier versions left there: the Linux engine checks that file's
-  CRC at signon for LAN co-op and Steam servers. Single-player works without
+  never `game_root`, which may be a shared Steam install): the Linux engine
+  checks that file's CRC at signon for LAN co-op and Steam servers.
+  Single-player works without
   it; `setup.sh`, the installer and the build tools only warn, and the LAN
   panel explains how to add it. A Windows Steam install already has it in
   `game_root`, which the build also accepts as a source.
