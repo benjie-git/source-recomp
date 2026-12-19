@@ -8,15 +8,19 @@
 #include <time.h>
 
 #define LAN_PENDING_MS 60000ull
-// Let the engine finish tearing down the client/map before removing its files
-// from the overlay; deactivating mid-shutdown can leave the old map's audio
-// playing in the main menu.
+// Disconnect grace: the engine keeps tearing the map down (sound streams,
+// materials) after IsInGame/IsConnected drop, and removing the session files
+// mid-shutdown leaves the old map's audio looping in the main menu. Anchor
+// the countdown on the main menu actually being visible (the moment the old
+// GameUI-based flow used) and only detach one second later.
 #define LAN_DISCONNECT_GRACE_MS 1000ull
+// Safety net when the menu never becomes visible after a disconnect.
+#define LAN_DISCONNECT_MAX_MS 60000ull
 #define VENGINECLIENT_IFACE "VEngineClient015"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int session_state;   // 0 idle, 1 pending connection, 2 connected
-static uint64_t started_ms, disconnect_ms;
+static uint64_t started_ms, disconnect_ms, disconnected_ms;
 static uint32_t engine_client;
 static uint64_t next_lookup;
 static _Atomic int connection = -1;
@@ -62,7 +66,7 @@ int rt_lan_overlay_session_active(void) {
     return active;
 }
 
-void rt_lan_overlay_session_tick_at(int connected, uint64_t now) {
+void rt_lan_overlay_session_tick_at(int connected, int menu_visible, uint64_t now) {
     int deactivate = 0, old_state;
     pthread_mutex_lock(&lock);
     old_state = session_state;
@@ -70,6 +74,7 @@ void rt_lan_overlay_session_tick_at(int connected, uint64_t now) {
         if (connected > 0) {
             session_state = 2;
             disconnect_ms = 0;
+            disconnected_ms = 0;
         } else if (now > started_ms && now - started_ms > LAN_PENDING_MS) {
             session_state = 0;
             started_ms = 0;
@@ -78,13 +83,19 @@ void rt_lan_overlay_session_tick_at(int connected, uint64_t now) {
     } else if (session_state == 2) {
         if (connected > 0) {
             disconnect_ms = 0;
-        } else if (!disconnect_ms) {
-            disconnect_ms = now;
-        } else if (now >= disconnect_ms && now - disconnect_ms >= LAN_DISCONNECT_GRACE_MS) {
-            session_state = 0;
-            started_ms = 0;
-            disconnect_ms = 0;
-            deactivate = 1;
+            disconnected_ms = 0;
+        } else {
+            if (!disconnected_ms) disconnected_ms = now;
+            if (menu_visible && !disconnect_ms) disconnect_ms = now;
+            if ((disconnect_ms && now >= disconnect_ms &&
+                 now - disconnect_ms >= LAN_DISCONNECT_GRACE_MS) ||
+                (now >= disconnected_ms && now - disconnected_ms >= LAN_DISCONNECT_MAX_MS)) {
+                session_state = 0;
+                started_ms = 0;
+                disconnect_ms = 0;
+                disconnected_ms = 0;
+                deactivate = 1;
+            }
         }
     }
     pthread_mutex_unlock(&lock);
@@ -93,7 +104,7 @@ void rt_lan_overlay_session_tick_at(int connected, uint64_t now) {
     if (deactivate) rt_paths_lan_overlay_deactivate();
 }
 
-void rt_lan_connection_poll(CPU *c) {
+void rt_lan_connection_poll(CPU *c, int menu_visible) {
     if (!c) return;
     const rt_game_profile *profile = rt_game_profile_current();
     if (!profile || !profile->name || strcmp(profile->name, "portal2")) {
@@ -115,7 +126,7 @@ void rt_lan_connection_poll(CPU *c) {
             }
         }
         if (!engine_client) {
-            rt_lan_overlay_session_tick_at(atomic_load(&connection), now);
+            rt_lan_overlay_session_tick_at(atomic_load(&connection), menu_visible, now);
             return;
         }
     }
@@ -127,7 +138,7 @@ void rt_lan_connection_poll(CPU *c) {
     uint32_t connected = R32(vtable + 26 * 4);
     uint32_t loading = R32(vtable + 27 * 4);
     if (!in_game || !connected || !loading) {
-        rt_lan_overlay_session_tick_at(atomic_load(&connection), now);
+        rt_lan_overlay_session_tick_at(atomic_load(&connection), menu_visible, now);
         return;
     }
     uint32_t args[1] = {engine_client};
@@ -136,7 +147,7 @@ void rt_lan_connection_poll(CPU *c) {
     int previous = atomic_exchange(&connection, active ? 1 : 0);
     if (previous != (active ? 1 : 0))
         fprintf(stderr, "[lan] engine connection %d -> %d\n", previous, active ? 1 : 0);
-    rt_lan_overlay_session_tick_at(active, now);
+    rt_lan_overlay_session_tick_at(active, menu_visible, now);
 }
 
 int rt_lan_connection_state(void) { return atomic_load(&connection); }

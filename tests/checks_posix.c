@@ -141,23 +141,37 @@ RT_CHECK(posix_lan_overlay_only_during_session) {
     assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "received-map"));
     listing("portal2/maps", 0, names, sizeof(names));
     assert(!strcmp(names, "base.bsp,extra.bsp,mp_coop_lan.bsp,other.bsp"));
-    // Pause/loading do not end a connected LAN session; only a real disconnect does.
-    rt_lan_overlay_session_tick_at(1, 1100);
-    rt_lan_overlay_session_tick_at(1, 1000000000000ull);
+    // Pause/loading do not end a connected LAN session; only a real disconnect
+    // does, and even then the session survives until the main menu is visible
+    // plus the grace period: unmounting mid-shutdown leaves the old map's
+    // audio looping in the main menu.
+    rt_lan_overlay_session_tick_at(1, 0, 1100);
+    rt_lan_overlay_session_tick_at(1, 1, 1000000000000ull);
     assert(rt_paths_lan_overlay_active());
-    rt_lan_overlay_session_tick_at(0, 1000000000001ull);
+    rt_lan_overlay_session_tick_at(0, 0, 1000000000001ull);
+    assert(rt_paths_lan_overlay_active());   // disconnected, menu not shown yet
+    rt_lan_overlay_session_tick_at(0, 0, 1000000001002ull);
     assert(rt_paths_lan_overlay_active());
-    rt_lan_overlay_session_tick_at(0, 1000000001002ull);
+    rt_lan_overlay_session_tick_at(0, 1, 1000000001003ull);   // main menu appears
+    assert(rt_paths_lan_overlay_active());   // grace period
+    rt_lan_overlay_session_tick_at(0, 1, 1000000002004ull);
     assert(!rt_paths_lan_overlay_active());
     resolved = rt_read_path(gp);
     assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
     listing("portal2/maps", 0, names, sizeof(names));
     assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
-    // A session that never connects is dropped after the pending timeout.
+    // Safety net: a disconnect with the menu never becoming visible ends the
+    // session after the disconnect cap.
     assert(rt_lan_overlay_session_begin_at(received, 2000) == 0);
-    rt_lan_overlay_session_tick_at(0, 60099);
+    rt_lan_overlay_session_tick_at(0, 0, 61000);
     assert(rt_paths_lan_overlay_active());
-    rt_lan_overlay_session_tick_at(0, 62001);
+    rt_lan_overlay_session_tick_at(0, 0, 63001);
+    assert(!rt_paths_lan_overlay_active());
+    // A session that never connects is dropped after the pending timeout.
+    assert(rt_lan_overlay_session_begin_at(received, 70000) == 0);
+    rt_lan_overlay_session_tick_at(0, 0, 128000);
+    assert(rt_paths_lan_overlay_active());
+    rt_lan_overlay_session_tick_at(0, 0, 131001);
     assert(!rt_paths_lan_overlay_active());
     cleanup();
 }

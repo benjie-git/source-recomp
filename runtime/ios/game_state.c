@@ -130,10 +130,10 @@ void rt_ios_game_state_poll(void) {
         if (engine_vgui) fprintf(stderr, "[ios] état du jeu : IEngineVGui à %#x\n", engine_vgui);
         if (!engine_vgui) return;
     }
-    rt_lan_connection_poll(c);
     uint32_t method = R32(R32(engine_vgui) + 3 * 4);
     int visible = (rt_invoke(c, method, &engine_vgui, 1) & 0xff) != 0;
     if (visible != ui_visible) fprintf(stderr, "[ios] interface du jeu %s\n", visible ? "affichée" : "masquée");
+    rt_lan_connection_poll(c, visible);
     // En jeu, les commandes tactiles sont une manette : Source ouvre alors ses
     // menus en mode manette, curseur caché et souris ignorée. Un vrai
     // déplacement de souris le ramène en mode souris (runtime/sdl_input.c).
