@@ -420,6 +420,58 @@ RT_CHECK(lan_library_downloaded_workshop_map) {
     rm_rf(root);
 }
 
+RT_CHECK(lan_library_host_mode_selection) {
+    // Hand-built selections: the hosting mode decides which directory the
+    // transfer server roots at and which one the overlay session exposes.
+    rt_lan_map local, recv_a, recv_b, workshop, builtin;
+    memset(&local, 0, sizeof local); memset(&recv_a, 0, sizeof recv_a);
+    memset(&recv_b, 0, sizeof recv_b); memset(&workshop, 0, sizeof workshop);
+    memset(&builtin, 0, sizeof builtin);
+    local.source = RT_LAN_MAP_LOCAL;
+    snprintf(local.source_path, sizeof(local.source_path),
+             "/tmp/mod/maps/mp_coop_local.bsp");
+    recv_a.source = RT_LAN_MAP_RECEIVED;
+    snprintf(recv_a.source_path, sizeof(recv_a.source_path),
+             "/tmp/mod/lan_coop/received/pack1/maps/mp_coop_a.bsp");
+    recv_b.source = RT_LAN_MAP_RECEIVED;
+    snprintf(recv_b.source_path, sizeof(recv_b.source_path),
+             "/tmp/mod/lan_coop/received/pack2/maps/mp_coop_b.bsp");
+    workshop.source = RT_LAN_MAP_STEAM_WORKSHOP;
+    snprintf(workshop.source_path, sizeof(workshop.source_path),
+             "/tmp/workshop/123/maps/mp_coop_ws.bsp");
+    builtin.source = RT_LAN_MAP_BUILTIN;
+    snprintf(builtin.source_path, sizeof(builtin.source_path), "builtin");
+
+    char pack[RT_LAN_PATH_MAX];
+    assert(rt_lan_received_pack_root_of_source(recv_a.source_path, pack, sizeof(pack)) == 0);
+    assert(!strcmp(pack, "/tmp/mod/lan_coop/received/pack1"));
+    assert(rt_lan_received_pack_root_of_source(local.source_path, pack, sizeof(pack)) < 0);
+    assert(rt_lan_received_pack_root_of_source("relative/maps/x.bsp", pack, sizeof(pack)) < 0);
+
+    assert(rt_lan_host_mode_for(&builtin, 1) == RT_LAN_HOST_MOD_ROOT);
+    assert(rt_lan_host_mode_for(&local, 1) == RT_LAN_HOST_MOD_ROOT);
+    assert(rt_lan_host_mode_for(&recv_a, 1) == RT_LAN_HOST_PACK);
+    assert(rt_lan_host_mode_for(&workshop, 1) == RT_LAN_HOST_STAGE);
+    rt_lan_map pair[2];
+    pair[0] = builtin; pair[1] = local;
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_MOD_ROOT);
+    pair[0] = recv_a; pair[1] = recv_a;   // two maps from the same pack
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_PACK);
+    pair[0] = recv_a; pair[1] = recv_b;   // two different packs
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_STAGE);
+    pair[0] = local; pair[1] = recv_a;    // local mixed with received
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_STAGE);
+    pair[0] = recv_a; pair[1] = workshop; // received mixed with Workshop
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_STAGE);
+    pair[0] = local; pair[1] = workshop;  // local mixed with Workshop
+    assert(rt_lan_host_mode_for(pair, 2) == RT_LAN_HOST_STAGE);
+    rt_lan_map trio[3];
+    trio[0] = builtin; trio[1] = recv_a; trio[2] = recv_a;
+    assert(rt_lan_host_mode_for(trio, 3) == RT_LAN_HOST_PACK);
+    trio[0] = builtin; trio[1] = local; trio[2] = workshop;
+    assert(rt_lan_host_mode_for(trio, 3) == RT_LAN_HOST_STAGE);
+}
+
 RT_CHECK(lan_library_received_overlay_scan) {
     char root[1024], mod_root[1200], received[1300], pack_dir[1350], p[1450];
     tmp_root(root, sizeof(root));
