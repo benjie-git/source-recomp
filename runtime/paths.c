@@ -41,7 +41,8 @@ static int lan_overlay_snapshot(char out[PATH_MAX], char mod[64]) {
     return present;
 }
 // Map a game-root-relative path (for example "portal2/maps/x.bsp") to the
-// LAN overlay. The overlay folder is <user_root>/<mod>/lan_coop/received,
+// LAN overlay. The overlay folder is the active session's directory under
+// <user_root>/<mod>/lan_coop (received/<pack-id> or sessions/<pack-id>),
 // which mirrors <mod_root>/ (not the game root), so the mod prefix is dropped.
 static int lan_overlay_join(const char *root, const char *mod, const char *relative,
                             char *out, size_t out_size) {

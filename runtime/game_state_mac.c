@@ -28,13 +28,13 @@ static void poll_ui(CPU *c, uint64_t now) {
         engine_vgui = rt_invoke(c, create, args, 2);
         if (!engine_vgui) return;
     }
-    rt_lan_connection_poll(c);
     uint32_t method = R32(R32(engine_vgui) + 3 * 4);
     int visible = (rt_invoke(c, method, &engine_vgui, 1) & 0xff) != 0;
     if (visible != ui_visible) {
         fprintf(stderr, "[lan] game UI %s\n", visible ? "visible" : "hidden");
         ui_visible = visible;
     }
+    rt_lan_connection_poll(c, visible);
 }
 
 void rt_mac_game_state_poll(CPU *c, uint64_t now_ms) {

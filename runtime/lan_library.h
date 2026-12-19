@@ -58,6 +58,26 @@ int rt_lan_library_import_folder(const char *mod_root, const char *folder,
 int rt_lan_library_stage_manifest(const char *mod_root, const rt_lan_manifest *manifest,
                                   char *err, size_t errsize);
 
+// How a hosting selection maps to directories:
+// - RT_LAN_HOST_MOD_ROOT: only local/builtin maps; serve <mod_root>, no
+//   overlay session needed (the engine loads the mod root directly).
+// - RT_LAN_HOST_PACK: every non-builtin map lives in the same received pack
+//   (<mod_root>/lan_coop/received/<pack-id>); serve and overlay that pack
+//   without copying anything.
+// - RT_LAN_HOST_STAGE: mixed sources (local + external, several packs,
+//   Workshop + received, ...); stage the whole manifest into an isolated
+//   sessions/<pack-id> directory and serve + overlay it from there.
+typedef enum {
+    RT_LAN_HOST_MOD_ROOT = 0,
+    RT_LAN_HOST_PACK = 1,
+    RT_LAN_HOST_STAGE = 2,
+} rt_lan_host_mode;
+rt_lan_host_mode rt_lan_host_mode_for(const rt_lan_map *selected, size_t count);
+
+// The received pack root (<mod_root>/lan_coop/received/<pack-id>) that a
+// received map's BSP source path lives in; -1 for other sources.
+int rt_lan_received_pack_root_of_source(const char *source_path, char *out, size_t out_size);
+
 // Map name to run on the host and serve to the client. Keep the original
 // basename so local, Workshop-cache and Steam Workshop copies of the same map
 // share one library entry and previously downloaded files are reused.

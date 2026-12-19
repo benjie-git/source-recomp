@@ -182,6 +182,48 @@ int rt_lan_library_host_map_name(const rt_lan_map *map, char *out, size_t out_si
     return 0;
 }
 
+// The received pack (<received>/<pack-id>) a received map's BSP lives in:
+// <...>/lan_coop/received/<pack-id>/maps/<name>.bsp -> <...>/received/<pack-id>.
+// Rejects paths that merely end in maps/ (local maps) or nest deeper.
+int rt_lan_received_pack_root_of_source(const char *source_path, char *out, size_t out_size) {
+    if (!source_path || !*source_path || !out || !out_size) return -1;
+    int n = snprintf(out, out_size, "%s", source_path);
+    if (n < 0 || n >= (int)out_size) return -1;
+    char *slash = strrchr(out, '/');
+    if (!slash) return -1;
+    *slash = 0;
+    slash = strrchr(out, '/');
+    if (!slash || strcmp(slash, "/maps")) return -1;
+    *slash = 0;
+    const char *marker = strstr(out, "/lan_coop/received/");
+    if (!marker) return -1;
+    const char *id = marker + strlen("/lan_coop/received/");
+    if (!*id || strchr(id, '/')) return -1;   // exactly the pack-id component
+    return 0;
+}
+
+rt_lan_host_mode rt_lan_host_mode_for(const rt_lan_map *selected, size_t count) {
+    int external = 0, local = 0, one_pack = 1;
+    char pack_root[PATH_MAX] = "";
+    for (size_t i = 0; i < count; ++i) {
+        const rt_lan_map *m = &selected[i];
+        if (m->source == RT_LAN_MAP_BUILTIN) continue;
+        if (m->source == RT_LAN_MAP_LOCAL) { local = 1; continue; }
+        external = 1;
+        if (m->source != RT_LAN_MAP_RECEIVED) { one_pack = 0; continue; }
+        char this_pack[PATH_MAX];
+        if (rt_lan_received_pack_root_of_source(m->source_path, this_pack, sizeof(this_pack)) < 0 ||
+            (pack_root[0] && strcmp(pack_root, this_pack))) {
+            one_pack = 0;
+        } else if (!pack_root[0]) {
+            snprintf(pack_root, sizeof(pack_root), "%s", this_pack);
+        }
+    }
+    if (!external) return RT_LAN_HOST_MOD_ROOT;   // builtin/local only
+    if (local) return RT_LAN_HOST_STAGE;          // local mixed with external sources
+    return one_pack ? RT_LAN_HOST_PACK : RT_LAN_HOST_STAGE;
+}
+
 static int path_exists_dir(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);

@@ -44,17 +44,6 @@ static BOOL mac_lan_button_enabled(void) {
     return env && *env && strcmp(env, "0") != 0;
 }
 
-static NSString *received_pack_root_for_source_path(const char *source_path) {
-    if (!source_path || !*source_path) return nil;
-    char pack[PATH_MAX];
-    snprintf(pack, sizeof(pack), "%s", source_path);
-    char *slash = strrchr(pack, '/');
-    if (slash) *slash = 0;
-    slash = strrchr(pack, '/');
-    if (slash && !strcmp(slash, "/maps")) *slash = 0;
-    return pack[0] ? [NSString stringWithUTF8String:pack] : nil;
-}
-
 static NSString *client_dll_missing_message(void) {
     if (rt_client_dll_present()) return nil;
     const char *user = rt_user_root();
@@ -1128,8 +1117,12 @@ static void set_host_error(NSString *title, NSString *message) {
     NSString *manifestMap = selected[0].title[0] ? [NSString stringWithUTF8String:selected[0].title] : mapName;
     rt_lan_map_source primarySource = selected[0].source;
     BOOL builtin = primarySource == RT_LAN_MAP_BUILTIN;
-    NSString *receivedPackRoot = primarySource == RT_LAN_MAP_RECEIVED
-        ? received_pack_root_for_source_path(selected[0].source_path) : nil;
+    rt_lan_host_mode hostMode = rt_lan_host_mode_for(selected, count);
+    NSString *receivedPackRoot = nil;
+    char pack_buf[RT_LAN_PATH_MAX];
+    if (hostMode == RT_LAN_HOST_PACK &&
+        rt_lan_received_pack_root_of_source(selected[0].source_path, pack_buf, sizeof(pack_buf)) == 0)
+        receivedPackRoot = [NSString stringWithUTF8String:pack_buf];
     NSString *modRoot = self.modRoot ?: [self computeModRoot];
     if (!modRoot.length) {
         free(selected);
@@ -1162,11 +1155,10 @@ static void set_host_error(NSString *title, NSString *message) {
         NSString *stageDir = nil;
         NSString *serverRoot = modRoot;
         if (rc == 0) {
-            if (primarySource == RT_LAN_MAP_RECEIVED) {
+            if (hostMode == RT_LAN_HOST_PACK) {
                 overlayRoot = receivedPackRoot;
                 serverRoot = overlayRoot ?: modRoot;
-            } else if (primarySource == RT_LAN_MAP_STEAM_WORKSHOP ||
-                       primarySource == RT_LAN_MAP_WORKSHOP_CACHE) {
+            } else if (hostMode == RT_LAN_HOST_STAGE) {
                 char stage[PATH_MAX];
                 if (rt_lan_session_stage_root(modRoot.UTF8String, &manifest, stage, sizeof(stage)) < 0) {
                     snprintf(err, sizeof(err), "Cannot build session staging path.");
