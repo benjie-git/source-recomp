@@ -1460,6 +1460,16 @@ static void set_host_error(NSString *title, NSString *message) {
             NSDate.date.timeIntervalSinceReferenceDate > self.joinConnectDeadline)
             self.joinConnectPending = NO;
     }
+    // The server rotates the pairing code after too many failed attempts;
+    // keep the displayed code in sync so the host can read it to joiners.
+    if (self.hosting && self.server) {
+        char code[32];
+        if (rt_lan_server_pairing_code(self.server, code, sizeof(code)) == 0 &&
+            ![self.pairingCode isEqualToString:[NSString stringWithUTF8String:code]]) {
+            self.pairingCode = [NSString stringWithUTF8String:code];
+            [self updateSummary];
+        }
+    }
     if (self.hostSessionActive && self.hostedMapStarted) {
         int connection = rt_lan_connection_state();
         if (connection > 0) self.hostConnectedOnce = YES;

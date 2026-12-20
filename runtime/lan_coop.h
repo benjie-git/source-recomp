@@ -12,6 +12,9 @@
 #define RT_LAN_MAX_MANIFEST_BYTES (4u * 1024u * 1024u)
 #define RT_LAN_MAX_REQUEST 8192
 #define RT_LAN_UDP_PORT_DEFAULT 27015
+// Consecutive wrong pairing codes accepted before the server rotates to a
+// freshly generated one.
+#define RT_LAN_PAIRING_MAX_ATTEMPTS 5
 #define RT_LAN_HTTP_PORT_DEFAULT 27016
 #define RT_LAN_DEFAULT_MAX_FILE (1024ull * 1024ull * 1024ull)
 #define RT_LAN_DEFAULT_MAX_TOTAL (4ull * 1024ull * 1024ull * 1024ull)
@@ -118,6 +121,10 @@ int rt_lan_server_port(const rt_lan_server *server);
 // server rejects all requests until a non-empty code is set.
 int rt_lan_server_set_pairing_code(rt_lan_server *server, const char *code,
                                    char *err, size_t errsize);
+// After RT_LAN_PAIRING_MAX_ATTEMPTS consecutive wrong codes the server
+// rotates to a freshly generated one; the host UI re-reads the current code
+// with this to keep displaying it.
+int rt_lan_server_pairing_code(rt_lan_server *server, char *out, size_t out_size);
 // Replace the active session manifest served by /v1/info and /v1/file/.
 int rt_lan_server_set_manifest(rt_lan_server *server, const rt_lan_manifest *manifest,
                                char *err, size_t errsize);

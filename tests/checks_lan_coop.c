@@ -332,7 +332,33 @@ RT_CHECK(lan_server_client_roundtrip) {
     rt_lan_client_options_default(&auth);
     snprintf(auth.pairing_code, sizeof(auth.pairing_code), "135790");
 
+    // Five consecutive wrong codes rotate the server to a fresh code: the
+    // stale code stops working and only the new one authenticates.
     rt_lan_manifest info;
+    char old_code[32] = "";
+    assert(rt_lan_server_pairing_code(server, old_code, sizeof(old_code)) == 0);
+    rt_lan_client_options wrong;
+    rt_lan_client_options_default(&wrong);
+    snprintf(wrong.pairing_code, sizeof(wrong.pairing_code), "0000");
+    for (int attempt = 0; attempt < RT_LAN_PAIRING_MAX_ATTEMPTS; ++attempt) {
+        assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
+                                        &info, &wrong, err, sizeof(err)) < 0);
+        assert(strstr(err, "HTTP 401"));
+    }
+    char rotated[32] = "";
+    assert(rt_lan_server_pairing_code(server, rotated, sizeof(rotated)) == 0);
+    assert(strlen(rotated) == 4 && strcmp(rotated, old_code) != 0);
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
+                                    &info, &auth, err, sizeof(err)) < 0);
+    assert(strstr(err, "HTTP 401"));
+    snprintf(auth.pairing_code, sizeof(auth.pairing_code), "%s", rotated);
+    // A failed attempt against the new code must not immediately rotate it.
+    assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
+                                    &info, &wrong, err, sizeof(err)) < 0);
+    char after_one[32] = "";
+    assert(rt_lan_server_pairing_code(server, after_one, sizeof(after_one)) == 0);
+    assert(!strcmp(after_one, rotated));
+
     assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, NULL, err, sizeof(err)) < 0);
     assert(strstr(err, "HTTP 401"));
     assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2", &info, &auth, err, sizeof(err)) == 0);

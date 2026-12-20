@@ -975,6 +975,7 @@ struct rt_lan_server {
     char *manifest_json;
     size_t manifest_len;
     char pairing_code[32];
+    int failed_pairing_attempts;
     uint64_t session_deadline_ms;
 };
 
@@ -1135,9 +1136,24 @@ static void server_handle(rt_lan_server *s, int fd) {
     {
         char got_code[64] = "", want_code[64] = "";
         int have = request_header_value(req, "X-Pairing-Code", got_code, sizeof(got_code));
+        int rotate = 0;
         pthread_mutex_lock(&s->lock);
         snprintf(want_code, sizeof(want_code), "%s", s->pairing_code);
+        if (want_code[0] && have && !strcmp(got_code, want_code)) {
+            s->failed_pairing_attempts = 0;
+        } else if (++s->failed_pairing_attempts >= RT_LAN_PAIRING_MAX_ATTEMPTS) {
+            // Too many wrong codes: switch to a fresh one so a guessed code
+            // cannot keep knocking. The host UI picks the rotation up and
+            // shows the new code.
+            rt_lan_generate_pairing_code(want_code, sizeof(want_code));
+            snprintf(s->pairing_code, sizeof(s->pairing_code), "%s", want_code);
+            s->failed_pairing_attempts = 0;
+            rotate = 1;
+        }
         pthread_mutex_unlock(&s->lock);
+        if (rotate)
+            fprintf(stderr, "[lan] pairing code rotated after %d failed attempts\n",
+                    RT_LAN_PAIRING_MAX_ATTEMPTS);
         if (!want_code[0] || !have || strcmp(got_code, want_code) != 0) {
             send_simple(fd, 401, "Unauthorized", "pairing code required\n");
             fprintf(stderr, "[lan] %s %s -> 401 (pairing code)\n", method, target);
@@ -1401,8 +1417,19 @@ int rt_lan_server_set_pairing_code(rt_lan_server *server, const char *code,
     }
     pthread_mutex_lock(&server->lock);
     snprintf(server->pairing_code, sizeof(server->pairing_code), "%s", code);
+    server->failed_pairing_attempts = 0;
     pthread_mutex_unlock(&server->lock);
     return 0;
+}
+
+// Current pairing code, for the host UI to display (it rotates after too
+// many failed attempts). Returns 0 or -1.
+int rt_lan_server_pairing_code(rt_lan_server *server, char *out, size_t out_size) {
+    if (!server || !out || !out_size) return -1;
+    pthread_mutex_lock(&server->lock);
+    snprintf(out, out_size, "%s", server->pairing_code);
+    pthread_mutex_unlock(&server->lock);
+    return out[0] ? 0 : -1;
 }
 
 int rt_lan_server_done(const rt_lan_server *server) {
