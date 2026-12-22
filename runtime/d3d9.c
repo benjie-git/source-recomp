@@ -28,6 +28,10 @@
 #include "sdl_common.h"
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <TargetConditionals.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -293,17 +297,21 @@ static int inside_app_bundle(const char *dir) {
 //   des ombres). L'amont ne sait annoncer que none, nvidia ou amd :
 //   P2_D3D9_VENDOR_ID 10de → nvidia, 1002 → amd, toute autre valeur → none
 //   (identité réelle, Apple) ; P2_D3D9_DEVICE_ID n'a pas d'équivalent.
+// - color.hdr.enable=false si hdr est nul (rt_d3d9_hdr_for_headroom) : l'amont
+//   passe la couche en HDR (EDR) dès que l'écran annonce une marge.
 // - log.dir : par défaut, mtld3d-logs à côté de l'exécutable, qui peut être
 //   dans un paquet .app signé ; ici <user_root>/d3d9metal-logs.
 // - shaderCache.enable=false si l'exécutable est dans un paquet .app : le
 //   cache (mtld3d_shaders.bin) s'écrit à côté de l'exécutable, sans clé pour
 //   le déplacer, donc dans le paquet signé. Ailleurs (build/), il reste actif.
 // Rend RT_D3D9_CONFIG_CACHE_OFF si le cache est coupé.
-int rt_d3d9_upstream_defaults(char *out, size_t size, const char *vendor, const char *user_root, const char *exe_dir) {
+int rt_d3d9_upstream_defaults(char *out, size_t size, const char *vendor, const char *user_root, const char *exe_dir,
+                              int hdr) {
     uint16_t id = parse_id(vendor, 0x10de);
     const char *spoof = id == 0x10de ? "nvidia" : id == 0x1002 ? "amd" : "none";
     int flags = 0;
-    size_t used = (size_t)snprintf(out, size, "%s;adapter.spoof=%s", rt_d3d9_memory_defaults, spoof);
+    size_t used = (size_t)snprintf(out, size, "%s;adapter.spoof=%s%s", rt_d3d9_memory_defaults, spoof,
+                                   hdr ? "" : ";color.hdr.enable=false");
     // Un chemin contenant « ; » couperait la chaîne : clé omise.
     if (user_root && *user_root && !strchr(user_root, ';') && used < size)
         used += (size_t)snprintf(out + used, size - used, ";log.dir=%s/d3d9metal-logs", user_root);
@@ -344,10 +352,41 @@ static void fill_host(void) {
 // fonction, après rt_d3d9_set_library dans les tests, garde la première).
 // Bibliothèque amont : ni d3d9metal_init ni table hôte, réglages posés dans
 // MTLD3D_CONFIG avant le premier Direct3DCreate9 (qui les lit).
+// Le HDR de l'amont reste-t-il actif sur un écran de marge EDR maximale
+// potential (NSScreen maximumPotentialExtendedDynamicRangeColorComponentValue) ?
+// Seulement au-dessus de 2× : sur un MacBook Neo (dalle à 2,00×, A18 Pro), la
+// couche HDR en plein écran n'était presque plus rafraîchie, moins d'une image
+// par seconde pour 289 présentées (issue #101), et une dalle à 2× n'a plus de
+// marge réelle dès que sa luminosité est haute. Marge inconnue (0) : non.
+int rt_d3d9_hdr_for_headroom(double potential) { return isfinite(potential) && potential > 2.05; }
+
+static double test_headroom;   // marge de l'écran pour la bibliothèque amont factice
+void rt_d3d9_set_test_headroom(double potential) { test_headroom = potential; }
+
+// Marge EDR maximale de l'écran de la fenêtre active ; 0 si elle est inconnue
+// (hors thread principal, où AppKit est interdit, ou sans écran).
+static double screen_headroom(void) {
+#if !TARGET_OS_IPHONE
+    if (test_abi) return test_headroom;
+    if (!pthread_main_np()) return 0;
+    id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSScreen"), sel_registerName("mainScreen"));
+    SEL potential = sel_registerName("maximumPotentialExtendedDynamicRangeColorComponentValue");
+    if (!screen || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(screen, sel_registerName("respondsToSelector:"), potential)) return 0;
+    return ((double (*)(id, SEL))objc_msgSend)(screen, potential);
+#else
+    return 0;
+#endif
+}
+
 static void configure_upstream(void) {
     char defaults[PATH_MAX + 256];
+    double headroom = screen_headroom();
+    int hdr = rt_d3d9_hdr_for_headroom(headroom);
     int flags = rt_d3d9_upstream_defaults(defaults, sizeof(defaults), getenv("P2_D3D9_VENDOR_ID"), rt_user_root(),
-                                          rt_executable_dir());
+                                          rt_executable_dir(), hdr);
+    if (!hdr)
+        fprintf(stderr, "d3d9: HDR off (color.hdr.enable=false): the display's peak headroom is %.2fx, HDR is kept "
+                        "above 2x (MTLD3D_CONFIG=color.hdr.enable=true forces it)\n", headroom);
     if (flags & RT_D3D9_CONFIG_CACHE_OFF)
         fprintf(stderr, "d3d9: shader cache off (shaderCache.enable=false): libd3d9 writes it next to the executable, "
                         "inside the signed app bundle\n");
