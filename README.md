@@ -64,8 +64,9 @@ in Steam with the account that owns it.
    [latest release](https://github.com/kanapitsas/source-recomp/releases/latest),
    unzip it and open **Natif Installer**. It offers to install the Xcode
    command line tools if they are missing.
-2. Get the game's Linux binaries. Click **Open Steam console** in the
-   installer, paste the command for your game, and wait for "Depot download
+2. Tick your games in the installer and continue to its **Game Files** step.
+   Click **Open Steam Console**, paste the command for each game (the
+   installer shows them with a Copy button), and wait for "Depot download
    complete":
 
    | Game | Command | Size |
@@ -75,7 +76,7 @@ in Steam with the account that owns it.
    | Portal | `download_depot 400 404` | about 150 MB |
    | Portal Stories: Mel | `download_depot 317400 317404` | about 90 MB |
 
-3. Tick the game in the installer, click **Build**, and open the game when it
+3. Continue to the **Build** step, click **Build**, and open the game when it
    is done. The first build takes 10 to 20 minutes per game. The apps go to
    `~/Applications`.
 
@@ -340,9 +341,11 @@ For Half-Life 2 and Portal they come with the Linux binaries.
 
 At startup, Portal 2 downloads every chamber you subscribed to and keeps them
 in memory (#72). The recompiled game has about 1.5 GB for that and everything
-else. Each launch saves some chambers to disk and later launches skip them, so
-start the game again until it stops happening, or unsubscribe from chambers you
-no longer play.
+else. New downloads are refused once less than 256 MB is left
+(`steam: Workshop download … not started` in the log), and the next launch
+fetches the rest. If it still runs out, restart the game (chambers already on
+disk are skipped), raise `P2_UGC_HEAP_RESERVE_MB`, or unsubscribe from chambers
+you no longer play.
 
 </details>
 
@@ -458,7 +461,7 @@ Manual build: [usage.md](docs/usage.md#manual-build). Releases:
 | `tools/` | ELF preparation, the lifter, build and run scripts, benchmarks |
 | `tests/` | Python tests (`test_*.py`) and C checks (`checks_*.c`) linked into `abi-smoke` |
 | `ios/` | app shell, Settings page, dependency build, signing project |
-| `installer/` | the Mac installer app (SwiftUI, one file) |
+| `installer/` | the Mac installer app (SwiftUI): detection and build, window, demo mode |
 | `config/` | the roots of each game; `local.json` is yours and ignored by git |
 | `docs/` | the documents listed above |
 | `experiments/` | the Steam init probe and the HID controller probe |

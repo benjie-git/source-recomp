@@ -7,7 +7,7 @@ and Play cannot compile the chamber.
 
 ## Install
 
-Tick the Puzzle Maker box under Portal 2 in the Natif Installer, or run:
+Turn on the Puzzle Maker switch in the Build step of the Natif Installer, or run:
 
 ```sh
 ./setup.sh --puzzle-maker

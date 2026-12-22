@@ -428,6 +428,7 @@ MTLD3D_CONFIG=render.scale=0.75 "$HOME/Applications/Portal 2 Natif.app/Contents/
 | `P2_TRACE_STAT=1` | every `stat`/`lstat` call and its result |
 | `P2_TRACE_FILES=<text>` | file opens, deletions and renames whose path contains the text |
 | `P2_TRACE_MMAP=1` | failed `mmap` and `malloc` calls with the arena and mapped sizes |
+| `P2_UGC_HEAP_RESERVE_MB=<n>` | guest heap kept free by refusing new Workshop downloads (256 by default, 1024 at most, `0` disables the check); a refusal logs `steam: Workshop download … not started` |
 
 **Generated code and crashes**
 
@@ -480,6 +481,9 @@ Maintainer steps; users never need them.
 3. **Installer**: tag the release, run `tools/build_installer.sh` (the app
    embeds `git archive HEAD`, so commit first) and upload
    `build/installer/Natif-Installer-<tag>.zip`.
+   To look at a screen of the installer without building a game, start the
+   app's `Contents/MacOS/installer` with `--demo building` (the other screens
+   are listed in `installer/Demo.swift`).
 
 With the certificate and the profile, the script signs with the hardened
 runtime, notarizes, staples and checks the result with `spctl`; it prints which

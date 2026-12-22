@@ -162,4 +162,8 @@ void rt_d3d9_set_upstream_library(d3d9metal_create_fn create);
 void rt_d3d9_set_test_view(void *(*view)(void *window), void *(*window)(void *view));
 // Clés posées devant MTLD3D_CONFIG pour l'amont (voir d3d9.c) ; rend des RT_D3D9_CONFIG_*.
 enum { RT_D3D9_CONFIG_CACHE_OFF = 1 };
-int rt_d3d9_upstream_defaults(char *out, size_t size, const char *vendor, const char *user_root, const char *exe_dir);
+int rt_d3d9_upstream_defaults(char *out, size_t size, const char *vendor, const char *user_root, const char *exe_dir,
+                              int hdr);
+// HDR de l'amont gardé pour un écran de cette marge EDR maximale (au-dessus de 2×).
+int rt_d3d9_hdr_for_headroom(double potential);
+void rt_d3d9_set_test_headroom(double potential);   // tests : marge de l'écran (0 par défaut)

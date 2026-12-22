@@ -17,12 +17,14 @@
 //   de breakpad par-dessus ceux du runtime.
 #include "steam.h"
 #include "modules.h"
+#include "posix.h"   // rt_heap_headroom
 #include <ctype.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -507,6 +509,22 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
     return 1;
 }
 
+int steam_is_ugc_download(const char *name) {
+    static const char prefix[] = "STEAMREMOTESTORAGE_INTERFACE_VERSION";
+    if (!name || strncmp(name, prefix, sizeof(prefix) - 1)) return 0;
+    const char *separator = strstr(name, "::");
+    return separator && !strcmp(separator + 2, "UGCDownload");
+}
+uint32_t steam_ugc_reserve(void) {
+    const char *value = getenv("P2_UGC_HEAP_RESERVE_MB");
+    char *end = NULL;
+    unsigned long mb = value && *value ? strtoul(value, &end, 10) : 256;
+    if (end && *end) mb = 256;
+    if (mb > 1024) mb = 1024;
+    return (uint32_t)mb << 20;
+}
+int steam_ugc_download_allowed(uint32_t headroom, uint32_t reserve) { return headroom > reserve; }
+
 // Appel invité d'un emplacement de vtable : "Version::Méthode" ou "Version::slotN".
 static int method_shim(CPU *c, const char *name) {
     const char *separator = strstr(name, "::");
@@ -528,6 +546,19 @@ static int method_shim(CPU *c, const char *name) {
     uint32_t object = R32(self);
     void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
     if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+    if (steam_is_ugc_download(name)) {
+        uint32_t headroom = rt_heap_headroom(), reserve = steam_ugc_reserve();
+        if (!steam_ugc_download_allowed(headroom, reserve)) {
+            static _Atomic unsigned refused;
+            unsigned n = atomic_fetch_add(&refused, 1) + 1;
+            if (n <= 3 || !(n & (n - 1)))   // 1, 2, 3, 4, 8, 16... : pas une ligne par image
+                fprintf(stderr, "steam: Workshop download %u not started: %u MiB left in the guest heap "
+                        "(reserve %u MiB, P2_UGC_HEAP_RESERVE_MB); the next launch downloads the rest\n",
+                        n, headroom >> 20, reserve >> 20);
+            steam_ret64(c, 0);   // k_uAPICallInvalid
+            return 1;
+        }
+    }
     m->fn(c, host, self + 4, sret);
     if (m->sret) steam_pop_hidden_pointer(c);
     return 1;

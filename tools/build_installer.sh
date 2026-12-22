@@ -1,6 +1,5 @@
 #!/bin/bash
-# Builds "Natif Installer.app" (installer/Installer.swift; Portal 2 and
-# Half-Life 2) with a snapshot of the committed repository inside, and a zip
+# Builds "Natif Installer.app" (installer/*.swift) with a snapshot of the committed repository inside, and a zip
 # for a GitHub release:
 #   build/installer/Natif Installer.app
 #   build/installer/Natif-Installer-<version>.zip
@@ -35,7 +34,7 @@ git diff --quiet HEAD -- || echo "warning: uncommitted changes are not in the in
 
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos13.0 \
-    installer/Installer.swift -o "$APP/Contents/MacOS/installer"
+    installer/*.swift -o "$APP/Contents/MacOS/installer"
 git archive --format=tar.gz -o "$APP/Contents/Resources/source.tar.gz" HEAD
 cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -137,9 +137,10 @@ the fork, `Direct3DCreate9` without `d3d9metal_init` means upstream. The
 ### Upstream library: behaviour to know
 
 > [!NOTE]
-> On a display with EDR headroom, upstream presents in HDR by default, so the
-> game looks brighter than with the fork or OpenGL.
-> `MTLD3D_CONFIG="color.hdr.enable=false"` turns it off.
+> Upstream presents in HDR on a display with EDR headroom, which makes the
+> game look brighter. The runtime keeps that only on displays whose peak
+> headroom is above 2× (#101); `MTLD3D_CONFIG="color.hdr.enable=true"` or
+> `=false` forces it either way.
 
 <details>
 <summary>Settings</summary>
@@ -147,7 +148,8 @@ the fork, `Direct3DCreate9` without `d3d9metal_init` means upstream. The
 The runtime puts these keys in front of `MTLD3D_CONFIG` before
 the first `Direct3DCreate9` (a key you set there comes later and wins):
 the same memory caps as the fork; `adapter.spoof=nvidia`, the counterpart
-of the fork's vendor id (issue #20); `log.dir=<user_dir>/d3d9metal-logs`,
+of the fork's vendor id (issue #20); `color.hdr.enable=false` on a display
+without enough headroom (see HDR below); `log.dir=<user_dir>/d3d9metal-logs`,
 since mtld3d logs next to the executable by default, which may be inside
 a signed app; and `shaderCache.enable=false` when the executable is inside
 a `.app` bundle, with a line on stderr, since upstream writes
@@ -166,9 +168,15 @@ and `P2_D3D9_CACHE` have no upstream counterpart.
 Upstream adds its own Metal view inside SDL's and, on a display with
 EDR headroom, presents in HDR by default (`color.hdr.enable = true`: the
 SDR picture is tone-mapped up, its whites reach the display's headroom).
-The fork's native build always stays SDR in the host's layer, so the game
-looks brighter on upstream. The bridge keeps upstream's default;
-`MTLD3D_CONFIG="color.hdr.enable=false"` turns it off.
+The runtime keeps that default only when the display of the active window
+reports a peak headroom above 2× (an XDR display reports 16×); otherwise,
+or when it cannot ask (off the main thread), it sets
+`color.hdr.enable=false` and says so on stderr (`d3d9: HDR off`). On a
+MacBook Neo (2.00×) the HDR layer made fullscreen refresh less than once a
+second while windowed mode was fine (#101), and such a panel has no real
+headroom left once its brightness is high. The choice is made once, when
+the library loads. `MTLD3D_CONFIG="color.hdr.enable=true"` or `=false`
+forces it either way.
 
 </details>
 

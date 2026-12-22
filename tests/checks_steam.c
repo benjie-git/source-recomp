@@ -600,3 +600,48 @@ RT_CHECK(steam_absent_client_exits_cleanly) {
     assert(strstr(unknown, "SteamAPI_Init failed") && strstr(unknown, "Check that Steam is running"));
     assert(absent[strlen(absent) - 1] == '\n' && running[strlen(running) - 1] == '\n' && unknown[strlen(unknown) - 1] == '\n');
 }
+
+// #72 : un téléchargement Workshop n'est lancé que s'il reste de la place dans
+// le tas invité au-delà de la réserve.
+RT_CHECK(steam_workshop_downloads_keep_a_heap_reserve) {
+    assert(steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCDownload"));
+    assert(steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION014::UGCDownload"));
+    assert(!steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCDownloadToLocation"));
+    assert(!steam_is_ugc_download("STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCRead"));
+    assert(!steam_is_ugc_download("STEAMUGC_INTERFACE_VERSION010::UGCDownload"));
+    assert(!steam_is_ugc_download(NULL));
+    unsetenv("P2_UGC_HEAP_RESERVE_MB");
+    assert(steam_ugc_reserve() == 256u << 20);
+    setenv("P2_UGC_HEAP_RESERVE_MB", "64", 1);
+    assert(steam_ugc_reserve() == 64u << 20);
+    setenv("P2_UGC_HEAP_RESERVE_MB", "lots", 1);
+    assert(steam_ugc_reserve() == 256u << 20);
+    unsetenv("P2_UGC_HEAP_RESERVE_MB");
+    assert(steam_ugc_download_allowed(300u << 20, 256u << 20));
+    assert(!steam_ugc_download_allowed(256u << 20, 256u << 20));
+    assert(!steam_ugc_download_allowed(10u << 20, 256u << 20));
+    // La marge suit les allocations du tas invité.
+    uint32_t before = rt_heap_headroom();
+    assert(before > (64u << 20));
+    uint32_t block = rt_alloc(32u << 20);
+    assert(block && rt_heap_headroom() <= before - (32u << 20));
+    assert(rt_free(block) == 0 && rt_heap_headroom() == before);
+}
+
+// Refus par le répartiteur : UGCDownload rend k_uAPICallInvalid (edx:eax = 0),
+// la pile reste équilibrée et la fonction de Steam n'est pas appelée (l'objet
+// hôte est factice : l'appeler planterait).
+RT_CHECK(steam_workshop_download_refused_through_the_dispatcher) {
+    if (!steam_dylib_available()) { printf("skip workshop refusal: %s not loadable\n", steam_dylib_path()); return; }
+    CPU cpu; rt_cpu_reset(&cpu);
+    uint32_t storage = steam_proxy(&cpu, &fake_storage, "STEAMREMOTESTORAGE_INTERFACE_VERSION016");
+    setenv("P2_UGC_HEAP_RESERVE_MB", "1024", 1);
+    uint32_t held[64]; unsigned count = 0;
+    while (rt_heap_headroom() >= (1024u << 20) && count < 64) assert((held[count++] = rt_alloc(64u << 20)));
+    assert(rt_heap_headroom() < (1024u << 20));
+    const uint32_t args[] = {0x1234, 0x5678, 0};   // UGCHandle_t (64 bits), unPriority
+    CPU c = call_method(storage, "STEAMREMOTESTORAGE_INTERFACE_VERSION016::UGCDownload", 0, 3, args);
+    assert(c.eax == 0 && c.edx == 0);
+    while (count) assert(rt_free(held[--count]) == 0);
+    unsetenv("P2_UGC_HEAP_RESERVE_MB");
+}
