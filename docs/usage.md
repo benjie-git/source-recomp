@@ -4,7 +4,8 @@ More detail than the [README](../README.md) needs.
 
 **Playing**: [Game language](#game-language) · [Controllers](#controllers) ·
 [LAN co-op](#lan-co-op-portal-2) ·
-[Saves between Mac and iPhone](#saves-between-mac-and-iphone-portal-2)<br>
+[Saves between Mac and iPhone](#saves-between-mac-and-iphone-portal-2) ·
+[Saves and Steam Cloud](#saves-and-steam-cloud)<br>
 **Building**: [Manual build](#manual-build) · [Run](#run) ·
 [Diagnostics](#diagnostics) · [Releases](#releases)
 
@@ -206,15 +207,46 @@ folder.
 Deletions cannot be synced because `devicectl` cannot delete a file on the
 device.
 
-**Steam Cloud** keeps the saves of the Steam game folder
-(`<game_root>/portal2/SAVE/<id>/`), synced by the Steam client that launches
-the game from there. This app reads that folder under its own user data but
-never writes there; `saves pull` follows the same rule.
+Steam Cloud is separate: see [below](#saves-and-steam-cloud). `saves pull`
+never writes into the Steam game folder. The iPhone has no Steam client.
 
 A version over iCloud, without the cable, needs the iCloud capability, which
 free Apple developer accounts cannot sign.
 
 </details>
+
+## Saves and Steam Cloud
+
+Steam syncs these games' saves by itself: when a session of the game ends, the
+Steam client scans fixed save folders of the game folder it installed
+(`portal2/SAVE/<SteamID64>/`; `hl2/save/`, `episodic/save/`, `ep2/save/` and
+`lostcoast/save/` for Half-Life 2). The apps never write there while playing:
+they read that folder under their own user data and write their saves to
+`user_dir`. So progress from Steam shows up in the app, but saves made in the
+app stay on this Mac until you copy them:
+
+```sh
+python3 tools/steam_saves.py status            # both sides, which is newer per file
+python3 tools/steam_saves.py push --dry-run    # what push would do, without copying
+python3 tools/steam_saves.py push              # app -> Steam game folder
+```
+
+Add `--game hl2`, `portal1` or `mel` before the command for another game.
+Quit the game first. `push` only copies files into Steam's folder; the upload is
+Steam's: with Steam open and online, open the game and quit it, then check the
+Cloud status in the Steam library. Checked on 22 December 2026 with Portal 2:
+Steam uploaded four new saves and four replaced autosaves at the end of the
+next session.
+
+- Copied: `*.sav`, `*.sav.kv` and `*.tga`. Nothing is deleted on either side.
+- A save that is newer in the Steam folder, or changed on both sides since the
+  last push, is kept and named in the output; `--force` replaces it. Names such
+  as `autosave.sav` are reused, so run `--dry-run` first: the newer date wins.
+- Whatever is replaced is first copied to `save-sync/backups/<date>-steam-push/`
+  in the app's folder (`~/Library/Application Support/<game> Natif/`).
+- The app's own copy hides a file of the same name in the Steam folder: an
+  `autosave.sav` that comes back newer from another computer shows as
+  `Steam folder newer` in `status`, and the app keeps loading its own.
 
 ## Manual build
 
