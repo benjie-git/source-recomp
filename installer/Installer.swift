@@ -1,19 +1,22 @@
 // Natif installer: a window around ./setup.sh for people who do not use
 // Terminal. It carries a snapshot of the repository (Resources/source.tar.gz,
 // made by tools/build_installer.sh), unpacks it in Application Support, finds
-// Portal 2 and Half-Life 2 the way setup.sh does, then runs setup.sh once per
+// the games the way setup.sh does, then runs setup.sh once per
 // game the user ticked and shows its steps. It never downloads a game: the
 // Steam console does, by the user's hand.
 //
-//   installer --snapshot out.png [state]   renders the window off screen
+// This file: detection, the build and its progress. Interface.swift: the
+// window. Demo.swift: the window with made-up games and a stand-in setup.sh.
+//
 //   installer --detect                     prints what it finds, then exits
+//   installer --demo <screen> [...]        development only, see Demo.swift
 import AppKit
 import SwiftUI
 
 // $HOME first (the same folder for a Finder app), so tests can point elsewhere.
 let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0) }
     ?? FileManager.default.homeDirectoryForCurrentUser
-// Source and build of both games (~5 GB each), apart from their saves.
+// Source and build of the games (~5 GB each), apart from their saves.
 // The folder name is the first release's (Portal 2 only), kept so that an
 // update rebuilds incrementally; uninstall.sh trashes it on its own yes.
 let sourceDir = home.appendingPathComponent("Library/Application Support/Portal 2 Natif Build")
@@ -34,6 +37,7 @@ struct Game: Identifiable, Equatable {
     let installFolder: String   // under steamapps/common
     let linuxFiles: [String]    // files of the Linux depot (setup.sh's checks)
     let minutes: Int
+    let iconFile: String        // the game's own icon, inside the game folder (tools/games.py)
     var mapCompiler: String? = nil   // Linux depot file of the Puzzle Maker's map compilers (setup.sh --puzzle-maker)
     var linuxManifest: String? = nil // supported release of the Linux depot (config/game-depot.json), nil: the current one
     var windowsDepot: Int? = nil    // optional depot of the Windows client.dll (Portal 2: 624, setup.sh)
@@ -42,6 +46,8 @@ struct Game: Identifiable, Equatable {
     var appName: String { "\(title) Natif" }
     var installedApp: URL { home.appendingPathComponent("Applications/\(appName).app") }
     var depotCommand: String { "download_depot \(appID) \(linuxDepot)" + (linuxManifest.map { " \($0)" } ?? "") }
+    var dataCommand: String { "download_depot \(appID) \(dataDepot)" }
+    var windowsCommand: String { "download_depot \(appID) \(windowsDepot ?? 0)" }
 
     func isGameFolder(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.appendingPathComponent(markerFile).path)
@@ -102,18 +108,18 @@ let mapCompilerMinutes = 10
 let allGames = [
     Game(id: "portal2", title: "Portal 2", appID: 620, dataDepot: 621, linuxDepot: 661, linuxSize: "about 90 MB",
          marker: "portal2", markerFile: "portal2/pak01_dir.vpk", installFolder: "Portal 2",
-         linuxFiles: ["bin/linux32/engine.so", "portal2/bin/linux32/server.so"], minutes: 10,
+         linuxFiles: ["bin/linux32/engine.so", "portal2/bin/linux32/server.so"], minutes: 10, iconFile: "portal2/resource/game.icns",
          mapCompiler: "bin/linux32/vbsp_linux", linuxManifest: "6767451192724244061",
          windowsDepot: 624, windowsFile: "portal2/bin/client.dll"),
     Game(id: "hl2", title: "Half-Life 2", appID: 220, dataDepot: 221, linuxDepot: 224, linuxSize: "about 320 MB",
          marker: "hl2_complete", markerFile: "hl2_complete/gameinfo.txt", installFolder: "Half-Life 2",
-         linuxFiles: ["hl2_linux", "bin/engine.so", "hl2_complete/bin/server.so"], minutes: 20),
+         linuxFiles: ["hl2_linux", "bin/engine.so", "hl2_complete/bin/server.so"], minutes: 20, iconFile: "hl2/resource/game.icns"),
     Game(id: "portal1", title: "Portal", appID: 400, dataDepot: 401, linuxDepot: 404, linuxSize: "about 150 MB",
          marker: "portal", markerFile: "portal/gameinfo.txt", installFolder: "Portal",
-         linuxFiles: ["hl2_linux", "bin/engine.so", "portal/bin/server.so", "bin/shaderapivk.so"], minutes: 10),
+         linuxFiles: ["hl2_linux", "bin/engine.so", "portal/bin/server.so", "bin/shaderapivk.so"], minutes: 10, iconFile: "portal/resource/game.icns"),
     Game(id: "mel", title: "Portal Stories Mel", appID: 317400, dataDepot: 317401, linuxDepot: 317404, linuxSize: "about 90 MB",
          marker: "portal_stories", markerFile: "portal_stories/bin/server.so", installFolder: "Portal Stories Mel",
-         linuxFiles: ["portal2_linux", "bin/engine.so", "bin/shaderapivk.so"], minutes: 15),
+         linuxFiles: ["portal2_linux", "bin/engine.so", "bin/shaderapivk.so"], minutes: 15, iconFile: "portal2.ico"),
 ]
 
 // MARK: - Detection (same rules as setup.sh)
@@ -156,9 +162,134 @@ func run(_ tool: String, _ args: [String]) -> (status: Int32, output: String) {
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
 }
 
+// MARK: - Build progress
+
+/// Where one setup.sh run is, read from its output. Counts are only the ones
+/// the tools print ("lifted a/b jobs", "compiled a/b files"); a phase without
+/// a count has none, and the window then shows an indeterminate bar.
+struct BuildProgress: Equatable {
+    enum Phase: Int, CaseIterable { case prepare, translate, compile, puzzleMaker, package }
+    var phase = Phase.prepare
+    var detail = "Unpacking the build tools"
+    var done = 0, total = 0
+    var secondsLeft: Double?     // measured on this phase's own pace, at `measured`
+    var measured = Date.distantPast
+
+    var fraction: Double? { total > 0 ? min(Double(done) / Double(total), 1) : nil }
+
+    private mutating func enter(_ phase: Phase, _ detail: String) {
+        self.phase = phase
+        self.detail = detail
+        done = 0; total = 0; secondsLeft = nil
+    }
+
+    /// "  compiled 33/330 files, 12 s" -> (33, 330, 12)
+    private static func count(_ line: String, _ prefix: String) -> (Int, Int, Double?)? {
+        guard line.hasPrefix(prefix) else { return nil }
+        let parts = line.dropFirst(prefix.count).prefix { $0 != " " }.split(separator: "/")
+        guard parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]), b > 0 else { return nil }
+        let words = line.split(separator: " ")
+        let seconds = words.last == "s" && words.count > 1 ? Double(words[words.count - 2]) : nil
+        return (a, b, seconds)
+    }
+
+    mutating func read(_ line: String, now: Date = Date()) {
+        if line.hasPrefix("==> ") {
+            let step = String(line.dropFirst(4))
+            if step.hasPrefix("Recompiling") { enter(.translate, "Reading the game’s code") }
+            else if step.hasPrefix("Building the Puzzle Maker") { enter(.puzzleMaker, "Reading the map tools’ code") }
+            else if step.hasPrefix("Creating") { enter(.package, "Putting the app together") }
+            else { enter(.prepare, BuildProgress.plain(step)) }
+        } else if let (a, b, _) = BuildProgress.count(line, "  lifted ") {
+            if phase != .puzzleMaker { phase = .translate }
+            (done, total, secondsLeft) = (a, b, nil)
+            detail = "Translating code"
+        } else if line.hasPrefix("generated C up to date") || line.contains(" named roots, ") {
+            // Translation is over (or was not needed); the compiler starts.
+            let next = phase == .puzzleMaker ? Phase.puzzleMaker : .compile
+            enter(next, "Starting the compiler")
+        } else if let (a, b, seconds) = BuildProgress.count(line, "  compiled ") {
+            if phase != .puzzleMaker { phase = .compile }
+            if a >= b { enter(phase, "Linking"); return }
+            (done, total) = (a, b)
+            detail = "Compiling files"
+            // Below a fifth of the files, the pace says little.
+            if let seconds, a * 5 >= b { secondsLeft = seconds / Double(a) * Double(b - a); measured = now }
+        }
+    }
+
+    /// setup.sh's step titles in plain words; an unknown one is shown as it is.
+    private static func plain(_ step: String) -> String {
+        let names = [("Checking tools", "Checking the developer tools"), ("Finding the games", "Checking the game files"),
+                     ("Downloading", "Downloading support libraries"), ("Host libraries", "Getting the support libraries"),
+                     ("Building libd3d9", "Building the Metal renderer, a few minutes the first time"),
+                     ("Writing config", "Saving the settings"), ("Preparing the Linux modules", "Reading the game’s Linux version")]
+        return names.first { step.hasPrefix($0.0) }?.1 ?? step
+    }
+
+    func timeLeft(at now: Date) -> String? {
+        guard let secondsLeft else { return nil }
+        let left = secondsLeft - now.timeIntervalSince(measured)
+        if left < 60 { return "Less than a minute left in this step" }
+        let minutes = Int((left / 60).rounded(.up))
+        return "About \(minutes) minute\(minutes == 1 ? "" : "s") left in this step"
+    }
+}
+
+/// A build that failed, in plain words, with the step where it can be fixed.
+struct Failure: Equatable {
+    enum Fix: Equatable { case retry, files, tools }
+    let title: String
+    let advice: String
+    let fix: Fix
+    let detail: String      // the tool's own message
+    var command: String? = nil   // to paste in the Steam console before trying again
+
+    init(title: String, advice: String, fix: Fix = .retry, detail: String) {
+        self.title = title; self.advice = advice; self.fix = fix; self.detail = detail
+    }
+
+    init(game: Game, detail: String, log: [String]) {
+        self.title = "\(game.title) could not be built"
+        self.detail = detail
+        let tail = log.suffix(60).joined(separator: "\n")
+        func says(_ words: String...) -> Bool { words.contains { detail.localizedCaseInsensitiveContains($0) } }
+        if tail.localizedCaseInsensitiveContains("No space left on device") {
+            (advice, fix) = ("The disk is full. Make room, about 5 GB per game, then try again.", .retry)
+        } else if says("command line tools") {
+            (advice, fix) = ("Apple’s developer tools are missing or incomplete.", .tools)
+        } else if says("SHA-256") {
+            (advice, fix) = ("A downloaded file is damaged. Delete the file named below, then try again.", .retry)
+        } else if says("not the release") {
+            (advice, fix) = ("These Linux files are from another version of the game. Download the right one in the Steam console, wait for “Depot download complete”, then try again.", .retry)
+            command = game.depotCommand
+        } else if says("does not look like", "data not found", "data was not found", "binaries not found", "data is incomplete", "old Portal Linux build", "(data depot") {
+            (advice, fix) = ("Some game files are missing or incomplete.", .files)
+        } else if says("could not download", "could not get the prebuilt") || tail.contains("curl: (") {
+            (advice, fix) = ("A download failed. Check the internet connection, then try again.", .retry)
+        } else {
+            (advice, fix) = ("The build stopped before the end. Try again: finished work is kept. If it stops at the same place, report the problem and attach the log.", .retry)
+        }
+    }
+}
+
 // MARK: - Model
 
-enum Phase: Equatable { case ready, installing, done, failed(String) }
+enum Phase: Equatable { case ready, installing, done, failed(Failure) }
+
+/// The screens, in order.
+enum Step: Int, CaseIterable, Identifiable {
+    case games, tools, files, build
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .games: return "Games"
+        case .tools: return "Developer Tools"
+        case .files: return "Game Files"
+        case .build: return "Build"
+        }
+    }
+}
 
 /// What the installer knows about one game.
 struct GameState: Equatable {
@@ -170,42 +301,90 @@ struct GameState: Equatable {
     var userChose = false      // the user ticked or unticked it: detection no longer changes it
     var built = false
     var dataIssue: String?
+    var gameArriving: Int64?   // bytes in a depot folder Steam is still writing
+    var linuxArriving: Int64?
     var ready: Bool { game != nil && linux != nil && dataIssue == nil }
+}
+
+/// Size of a depot folder, to see whether Steam is still writing it.
+func folderSize(_ url: URL) -> Int64 {
+    let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey])
+    var total: Int64 = 0
+    while let file = files?.nextObject() as? URL {
+        total += Int64((try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0)
+    }
+    return total
 }
 
 @MainActor
 final class Installer: ObservableObject {
+    static let shared = Installer()
+
     @Published var tools = false
+    @Published var toolsRequested = false     // Apple's installer was opened from here
+    @Published var toolsProblem = false       // ... and it refused
     @Published var states: [String: GameState] = Dictionary(uniqueKeysWithValues: allGames.map { ($0.id, GameState()) })
+    @Published var current = Step.games
     @Published var phase = Phase.ready
-    @Published var step = ""
-    @Published var progress = 0.0
+    @Published var progress = BuildProgress()
+    @Published var building: Game?
     @Published var log: [String] = []
+    @Published var logLines = 0               // all lines so far, `log` keeps the last ones
     @Published var warnings: [String] = []
-    @Published var showLog = false
     @Published var puzzleMaker = false   // the user's wish; buildsMapCompilers says whether it applies
+    @Published var checking = false
+    @Published var lastChecked: Date?
+    @Published var copied: String?            // last command copied
+    @Published var stopping = false
+    @Published var stopped = false            // the last build was stopped by the user
+    @Published var started = Date()
+    @Published var finished = Date()
+    @Published private(set) var queue: [Game] = []   // games still to build in this run
+    private(set) var runGames: [Game] = []           // games of this run
+    private(set) var runHasMapCompilers = false      // the current setup.sh run also builds them
+    var onStopped: (() -> Void)?                     // quitting waits for setup.sh to end
     private var process: Process?
     private var timer: Timer?
-    private var queue: [Game] = []       // games still to build in this run
-    private var runCount = 1, runIndex = 0
-    private var runHasMapCompilers = false   // the current setup.sh run also builds them
+    private var activity: NSObjectProtocol?
+    private var settled: Set<String> = []      // depot folders that stopped growing
+    private var sizes: [String: Int64] = [:]   // the others, at the last look
 
     func state(_ game: Game) -> GameState { states[game.id] ?? GameState() }
-    var chosen: [Game] { allGames.filter { state($0).selected && state($0).ready } }
+    var selected: [Game] { allGames.filter { state($0).selected } }
+    var chosen: [Game] { selected.filter { state($0).ready } }
+    var waiting: [Game] { selected.filter { !state($0).ready } }
     var canInstall: Bool { tools && !chosen.isEmpty && phase != .installing }
     var built: [Game] { allGames.filter { state($0).built } }
     func buildsMapCompilers(_ game: Game) -> Bool {
         puzzleMaker && state(game).selected && game.hasMapCompiler(state(game).linux)
     }
-    var minutes: Int { chosen.map { $0.minutes + (buildsMapCompilers($0) ? mapCompilerMinutes : 0) }.reduce(0, +) }
+    func minutes(_ games: [Game]) -> Int {
+        games.map { $0.minutes + (buildsMapCompilers($0) ? mapCompilerMinutes : 0) }.reduce(0, +)
+    }
+
+    func isDone(_ step: Step) -> Bool {
+        switch step {
+        case .games: return !selected.isEmpty
+        case .tools: return tools
+        case .files: return !selected.isEmpty && waiting.isEmpty
+        case .build: return phase == .done
+        }
+    }
+
+    /// Continue: the next screen where something is left to do.
+    func advance() {
+        let next = Step.allCases.first { $0.rawValue > current.rawValue && ($0 == .build || !isDone($0)) }
+        current = next ?? .build
+    }
 
     func setSelected(_ game: Game, _ on: Bool) {
         states[game.id]?.selected = on
         states[game.id]?.userChose = true
+        if phase != .installing { phase = .ready }
     }
 
-    func setGame(_ game: Game, _ url: URL) { states[game.id]?.game = url; tickIfReady(game) }
-    func setLinux(_ game: Game, _ url: URL) { states[game.id]?.linux = url; tickIfReady(game) }
+    func setGame(_ game: Game, _ url: URL) { settled.insert(url.path); states[game.id]?.game = url; tickIfReady(game) }
+    func setLinux(_ game: Game, _ url: URL) { settled.insert(url.path); states[game.id]?.linux = url; tickIfReady(game) }
     func setWindows(_ game: Game, _ url: URL) { states[game.id]?.windows = url; tickIfReady(game) }
 
     /// A game becomes ticked when it is found, unless the user unticked it.
@@ -213,32 +392,64 @@ final class Installer: ObservableObject {
         guard var s = states[game.id] else { return }
         s.dataIssue = s.game.flatMap { game.dataIssue($0) }
         s.needsWindows = game.windowsFile != nil && !game.hasWindowsClient(in: s.game)
+        if s.game != nil { s.gameArriving = nil }
+        if s.linux != nil { s.linuxArriving = nil }
         if s.ready && !s.userChose { s.selected = true }
-        if !s.ready { s.selected = false }
         states[game.id] = s
     }
 
+    /// A depot folder that appeared while the window is open counts once its
+    /// size is the same at two looks: its first files come long before the last.
+    /// Returns the folder when it is complete, else the bytes it has so far.
+    func settle(_ found: URL?, depot: (url: URL, size: Int64)?) -> (url: URL?, arriving: Int64?) {
+        guard let depot, found == nil || found == depot.url else { return (found, nil) }
+        let path = depot.url.path
+        if found != nil, sizes[path] == depot.size || lastChecked == nil { settled.insert(path) }
+        sizes[path] = depot.size
+        return found != nil && settled.contains(path) ? (found, nil) : (nil, depot.size)
+    }
+
     func refresh() {
+        guard Demo.current == nil, !checking else { return }
+        checking = true
+        let settled = settled
         Task.detached {
+            // The depot folder and its size, unless it is already known to be complete.
+            func depot(_ game: Game, _ id: Int) -> (url: URL, size: Int64)? {
+                guard let url = findDepot(game.appID, id), !settled.contains(url.path) else { return nil }
+                return (url, folderSize(url))
+            }
             let t = hasCommandLineTools()
-            let found = allGames.map { ($0, $0.findGame(), $0.findLinux(), $0.findWindows()) }
+            let found = allGames.map { ($0, $0.findGame(), $0.findLinux(), $0.findWindows(),
+                                        depot($0, $0.dataDepot), depot($0, $0.linuxDepot)) }
             await MainActor.run {
                 self.tools = t
-                for (game, g, l, w) in found {
+                for (game, g, l, w, dataDepot, linuxDepot) in found {
                     let s = self.state(game)
-                    if s.game == nil || !game.isGameFolder(s.game!) || game.dataIssue(s.game!) != nil { self.states[game.id]?.game = g }
-                    if s.linux == nil || !game.isLinuxDepot(s.linux!) { self.states[game.id]?.linux = l }
+                    if s.game == nil || !game.isGameFolder(s.game!) || game.dataIssue(s.game!) != nil {
+                        let r = self.settle(g, depot: dataDepot)
+                        self.states[game.id]?.game = r.url
+                        self.states[game.id]?.gameArriving = r.arriving
+                    }
+                    if s.linux == nil || !game.isLinuxDepot(s.linux!) {
+                        let r = self.settle(l, depot: linuxDepot)
+                        self.states[game.id]?.linux = r.url
+                        self.states[game.id]?.linuxArriving = r.arriving
+                    }
                     if game.windowsFile != nil, s.windows == nil || !game.isWindowsDepot(s.windows!) {
                         self.states[game.id]?.windows = w
                     }
                     self.tickIfReady(game)
                 }
+                self.lastChecked = Date()
+                self.checking = false
             }
         }
     }
 
     /// Polls while something is missing: the tools installer and Steam downloads finish on their own.
     func startWatching() {
+        guard timer == nil else { return }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -251,14 +462,23 @@ final class Installer: ObservableObject {
         }
     }
 
-    func installTools() { run("/usr/bin/xcode-select", ["--install"]) }
+    func installTools() {
+        toolsRequested = true
+        guard Demo.current == nil else { return }
+        toolsProblem = run("/usr/bin/xcode-select", ["--install"]).status != 0
+    }
 
-    func openSteamConsole() { NSWorkspace.shared.open(URL(string: "steam://open/console")!) }
+    func openSteamConsole() {
+        guard Demo.current == nil else { return }
+        NSWorkspace.shared.open(URL(string: "steam://open/console")!)
+    }
 
     func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
+
+    func copyCommand(_ text: String) { copy(text); copied = text }
 
     func choose(_ title: String, expected: String, valid: @escaping (URL) -> Bool, set: @escaping (URL) -> Void) {
         let panel = NSOpenPanel()
@@ -275,17 +495,36 @@ final class Installer: ObservableObject {
         }
     }
 
+    func chooseGame(_ game: Game) {
+        choose("Choose the \(game.title) folder (it contains \(game.marker))", expected: "the \(game.marker) folder",
+               valid: game.isGameFolder) { self.setGame(game, $0) }
+    }
+
+    func chooseLinux(_ game: Game) {
+        choose("Choose the depot_\(game.linuxDepot) folder of the Linux binaries",
+               expected: game.linuxFiles[0], valid: game.isLinuxDepot) { self.setLinux(game, $0) }
+    }
+
     func install() {
         let games = chosen
         guard !games.isEmpty else { return }
+        current = .build
         phase = .installing
-        log = []; warnings = []; step = "Unpacking the source"; progress = 0
+        log = []; logLines = 0; warnings = []; stopping = false; stopped = false
+        progress = BuildProgress(); started = Date()
         for game in allGames { states[game.id]?.built = false }
-        queue = games; runCount = games.count; runIndex = 0
+        queue = games; runGames = games; building = games.first
+        // The Mac must not fall asleep, nor nap this app, in the middle of a build.
+        if activity == nil { activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Building games") }
         Task.detached {
-            do { try unpackSource() } catch {
-                await MainActor.run { self.phase = .failed("Could not unpack the source: \(error.localizedDescription)") }
-                return
+            if Demo.current == nil {
+                do { try unpackSource() } catch {
+                    await MainActor.run {
+                        self.finish(.failed(Failure(title: "The build could not start",
+                                                    advice: "The installer could not unpack its build tools.", detail: error.localizedDescription)))
+                    }
+                    return
+                }
             }
             await MainActor.run { self.runNext() }
         }
@@ -294,17 +533,37 @@ final class Installer: ObservableObject {
     /// setup.sh once per ticked game, with its folders: the same build/ and
     /// config/local.json, each game in its own build tree.
     private func runNext() {
-        guard !queue.isEmpty else { phase = .done; return }
+        if stopping { stopped = true; finish(.ready); return }
+        guard !queue.isEmpty else { finish(.done); return }
         let game = queue.removeFirst()
         let s = state(game)
         guard let gameDir = s.game, let linux = s.linux else { runNext(); return }
+        building = game
         runSetup(game: game, gameDir: gameDir, linux: linux)
+    }
+
+    private func finish(_ result: Phase) {
+        queue = []; process = nil; finished = Date(); stopping = false
+        phase = result
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        if let onStopped { onStopped(); return }
+        let message: String
+        switch result {
+        case .done: message = "The build is finished"
+        case .failed(let failure): message = failure.title
+        default: message = "Build stopped"
+        }
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        if result != .ready { NSApp.requestUserAttention(.informationalRequest) }   // one bounce, only in the background
     }
 
     private func runSetup(game: Game, gameDir: URL, linux: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         runHasMapCompilers = buildsMapCompilers(game)
+        progress = BuildProgress()
         p.arguments = [sourceDir.appendingPathComponent("setup.sh").path, "--game", game.id]
             + (runHasMapCompilers ? ["--puzzle-maker"] : []) + [gameDir.path, linux.path]
         p.currentDirectoryURL = sourceDir
@@ -312,12 +571,20 @@ final class Installer: ObservableObject {
         // A Finder app gets a bare PATH: add Rust's and Homebrew's, used when present.
         let extra = [home.appendingPathComponent(".cargo/bin").path, "/opt/homebrew/bin"]
         env["PATH"] = (extra + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]).joined(separator: ":")
+        // Into a pipe, Python keeps its lines for later: the counts must come when they are printed.
+        env["PYTHONUNBUFFERED"] = "1"
         p.environment = env
+        var logFile = logFile
+        if let demo = Demo.current {   // never the real setup.sh, nor the real log
+            p.arguments?[0] = demo.script.path
+            p.currentDirectoryURL = demo.folder
+            logFile = demo.log
+        }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
         try? FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if runIndex == 0 { FileManager.default.createFile(atPath: logFile.path, contents: nil) }
+        if game == runGames.first { FileManager.default.createFile(atPath: logFile.path, contents: nil) }
         let logHandle = try? FileHandle(forWritingTo: logFile)
         _ = try? logHandle?.seekToEnd()
         let buffer = LineBuffer()
@@ -328,7 +595,7 @@ final class Installer: ObservableObject {
             if !chunk.isEmpty {
                 logHandle?.write(chunk)
                 let lines = buffer.append(chunk)
-                if !lines.isEmpty { Task { @MainActor in self.consume(lines) } }
+                if !lines.isEmpty { DispatchQueue.main.async { self.consume(lines) } }
                 return
             }
             handle.readabilityHandler = nil
@@ -336,60 +603,35 @@ final class Installer: ObservableObject {
             let rest = buffer.flush()
             p.waitUntilExit()
             let status = p.terminationStatus
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self.consume(rest)
                 if status == 0 {
                     self.states[game.id]?.built = true
-                    self.runIndex += 1
                     self.runNext()
+                } else if self.stopping {
+                    self.stopped = true
+                    self.finish(.ready)
                 } else {
-                    self.queue = []
-                    let error = self.log.last { $0.hasPrefix("error:") } ?? "setup.sh stopped (exit \(status))."
-                    self.phase = .failed("\(game.title): " + error.replacingOccurrences(of: "error: ", with: ""))
-                    self.showLog = true
+                    let error = self.log.last { $0.hasPrefix("error:") }?.replacingOccurrences(of: "error: ", with: "")
+                        ?? self.log.last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                        ?? "setup.sh stopped (exit \(status))."
+                    self.finish(.failed(Failure(game: game, detail: error, log: self.log)))
                 }
             }
         }
-        do { try p.run(); process = p } catch { phase = .failed("Could not start setup.sh: \(error.localizedDescription)") }
-    }
-
-    /// Progress from setup.sh's output: its steps, then build_game.py's
-    /// "lifted a/b jobs" (10-35 %) and "compiled a/b files" (35-95 %). With the
-    /// map compilers, a second build follows the game's: the game then fills
-    /// 10-55 % and the compilers 55-95 %, each split the same way.
-    static func progress(after line: String, from current: Double, mapCompilers: Bool = false) -> Double {
-        func fraction(_ prefix: String) -> Double? {
-            guard let r = line.range(of: prefix) else { return nil }
-            let parts = line[r.upperBound...].prefix { $0 != " " && $0 != "," }.split(separator: "/")
-            guard parts.count == 2, let a = Double(parts[0]), let b = Double(parts[1]), b > 0 else { return nil }
-            return min(a / b, 1)
+        do { try p.run(); process = p } catch {
+            finish(.failed(Failure(title: "The build could not start", advice: "macOS did not run the build script.",
+                                   detail: error.localizedDescription)))
         }
-        let first = 0.10, last = 0.95, middle = mapCompilers ? 0.55 : last
-        let (start, end) = mapCompilers && current >= middle ? (middle, last) : (first, middle)
-        let lifted = start + (end - start) * 0.25 / 0.85
-        var value = current
-        if line.hasPrefix("==> Recompiling") { value = first }
-        else if line.hasPrefix("==> Building the Puzzle Maker") { value = middle }
-        else if line.hasPrefix("==> Creating") { value = last }
-        else if line.hasPrefix("==> ") { value = min(current + 0.012, first) }
-        else if let f = fraction("lifted ") { value = start + (lifted - start) * f }
-        else if let f = fraction("compiled ") { value = lifted + (end - lifted) * f }
-        return max(current, value)
     }
 
     private func consume(_ lines: [String]) {
         for line in lines {
-            // Each game's run fills its own share of the bar.
-            let share = 1.0 / Double(max(runCount, 1)), base = Double(runIndex) * share
-            let inRun = min(max((progress - base) / share, 0), 1)
-            progress = base + share * Installer.progress(after: line, from: inRun, mapCompilers: runHasMapCompilers)
-            if line.hasPrefix("==> ") {
-                step = String(line.dropFirst(4))
-            } else if line.hasPrefix("warning: ") {
-                warnings.append(String(line.dropFirst(9)))
-            }
+            progress.read(line)
+            if line.hasPrefix("warning: ") { warnings.append(String(line.dropFirst(9))) }
             log.append(line)
         }
+        logLines += lines.count
         if log.count > 4000 { log.removeFirst(log.count - 4000) }
     }
 
@@ -397,11 +639,69 @@ final class Installer: ObservableObject {
     /// group when it leads one (Process gives it one on macOS), else to bash,
     /// whose trap (setup.sh) forwards the signal to its children.
     func cancel() {
-        guard let p = process, p.isRunning else { return }
+        guard phase == .installing else { return }
+        stopping = true
+        guard let p = process, p.isRunning else { return }   // still unpacking: runNext looks at `stopping`
         if killpg(p.processIdentifier, SIGINT) != 0 { p.interrupt() }
     }
 
-    func open(_ game: Game) { NSWorkspace.shared.open(game.installedApp) }
+    func open(_ game: Game) {
+        guard Demo.current == nil else { return }
+        NSWorkspace.shared.open(game.installedApp)
+    }
+    func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    var logURL: URL { Demo.current?.log ?? logFile }
+}
+
+/// What --self-test prints: tests/test_installer.py reads it.
+@MainActor
+func selfTest() {
+    func play(_ title: String, _ lines: [String]) {
+        print("# " + title)
+        var p = BuildProgress()
+        for line in lines {
+            p.read(line)
+            print("\(p.phase) \(p.done)/\(p.total) \(p.secondsLeft.map { String(Int($0.rounded())) } ?? "-") | \(p.detail)")
+        }
+    }
+    play("game", ["==> Checking tools", "==> Something new", "==> Recompiling Portal 2 (about 10 minutes)",
+                  "  lifted 40/80 jobs: 1 functions, 2 instructions, 9 s", "1891 named roots, 87404 roots",
+                  "  compiled 33/330 files, 12 s", "  compiled 165/330 files, 60 s", "  compiled 330/330 files, 120 s",
+                  "==> Creating ~/Applications/Portal 2 Natif.app"])
+    play("rebuild", ["==> Recompiling Portal 2 (about 10 minutes)", "generated C up to date: 1 functions", "0/402 files compiled in 0 s"])
+    play("puzzle maker", ["==> Building the Puzzle Maker map compilers", "  lifted 4/4 jobs: 1 functions, 2 instructions, 1 s",
+                          "12 named roots, 40 roots", "  compiled 50/100 files, 60 s", "  compiled 100/100 files, 120 s"])
+    print("# failures")
+    let game = allGames[0]
+    for (error, log) in [
+        ("Portal 2's Linux binaries not found. Fetch them with your Steam account:", []),
+        ("the Linux binaries in /x are not the release this checkout supports (changed: engine.so)", []),
+        ("Xcode command line tools missing: xcode-select --install", []),
+        ("could not get the prebuilt host libraries from https://example.invalid.", []),
+        ("/x/a.deb: SHA-256 1, expected 2 (delete it and re-run)", []),
+        ("compilation failed:", ["fatal error: No space left on device"]),
+        ("compilation failed:", []),
+    ] {
+        let f = Failure(game: game, detail: error, log: log)
+        print("\(f.fix) | \(f.advice) | \(f.command ?? "-")")
+    }
+    print("# depot folder")
+    let model = Installer(), folder = URL(fileURLWithPath: "/depot_224")
+    func look(_ when: String, complete: Bool, _ size: Int64) {
+        let r = model.settle(complete ? folder : nil, depot: (folder, size))
+        print("\(when): \(r.url == nil ? "waiting" : "found") \(r.arriving.map(String.init) ?? "-")")
+        model.lastChecked = Date()
+    }
+    look("at launch", complete: false, 10)
+    look("first files", complete: true, 20)
+    look("growing", complete: true, 30)
+    look("same size", complete: true, 30)
+    model.lastChecked = nil
+    look("already there at launch", complete: true, 50)
+    print("# commands")
+    for game in allGames {
+        print("\(game.id): \(game.dataCommand) | \(game.depotCommand) | \(game.windowsDepot == nil ? "-" : game.windowsCommand)")
+    }
 }
 
 /// Splits setup.sh's output into lines. FileHandle calls its readability
@@ -490,316 +790,18 @@ nonisolated func unpackSource() throws {
     try? fm.removeItem(at: old)
 }
 
-// MARK: - Views
-
-struct StepRow<Content: View>: View {
-    let number: Int
-    let title: String
-    let ok: Bool
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            ZStack {
-                Circle().fill(ok ? Color.green : Color.secondary.opacity(0.18)).frame(width: 22, height: 22)
-                if ok { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white) }
-                else { Text("\(number)").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary) }
-            }
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(title).font(.headline)
-                content.font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-struct Command: View {
-    let text: String
-    let copy: (String) -> Void
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.12)))
-            Button("Copy") { copy(text) }.controlSize(.small)
-        }
-    }
-}
-
-struct PathLine: View {
-    let url: URL?
-    let missing: String
-    var body: some View {
-        if let url { Text(url.path).lineLimit(1).truncationMode(.middle).help(url.path) }
-        else { Text(missing).fixedSize(horizontal: false, vertical: true) }
-    }
-}
-
-let windowTitle = "Portal 2, Half-Life 2 and Portal for Apple silicon"
-
-/// One game: a checkbox, then where its files are or how to get them.
-struct GameRow: View {
-    @ObservedObject var model: Installer
-    let game: Game
-
-    var body: some View {
-        let s = model.state(game)
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(isOn: Binding(get: { s.selected }, set: { model.setSelected(game, $0) })) {
-                Text(game.title).font(.headline).foregroundStyle(.primary)
-            }
-            .toggleStyle(.checkbox)
-            .disabled(!s.ready || model.phase == .installing)
-            VStack(alignment: .leading, spacing: 6) {
-                if let url = s.game {
-                    PathLine(url: url, missing: "")
-                    if let issue = s.dataIssue {
-                        Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        Command(text: "download_depot \(game.appID) \(game.dataDepot)", copy: model.copy)
-                    }
-                } else {
-                    Text("Game data not found: install \(game.title) with Steam (the current version), choose its folder, or paste this in the Steam console and wait for “Depot download complete”:")
-                        .fixedSize(horizontal: false, vertical: true)
-                    Command(text: "download_depot \(game.appID) \(game.dataDepot)", copy: model.copy)
-                }
-                if let url = s.linux {
-                    PathLine(url: url, missing: "")
-                } else {
-                    Text("Linux binaries: paste this in the Steam console, then wait for “Depot download complete” (\(game.linuxSize)):")
-                        .fixedSize(horizontal: false, vertical: true)
-                    Command(text: game.depotCommand, copy: model.copy)
-                }
-                if let file = game.windowsFile, s.needsWindows {
-                    if let url = s.windows {
-                        PathLine(url: url, missing: "")
-                    } else {
-                        Text("Windows client.dll (\(file)) is optional: single-player works without it, but LAN co-op and joining Steam-hosted servers need it. To add it later, paste this in the Steam console and wait for “Depot download complete”:")
-                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        Command(text: "download_depot \(game.appID) \(game.windowsDepot ?? 0)", copy: model.copy)
-                    }
-                }
-                HStack {
-                    if !s.ready { Button("Open Steam console") { model.openSteamConsole() } }
-                    if s.game == nil || s.dataIssue != nil {
-                        Button("Choose game folder…") {
-                            model.choose("Choose the \(game.title) folder (it contains \(game.marker))", expected: "the \(game.marker) folder",
-                                         valid: game.isGameFolder) { model.setGame(game, $0) }
-                        }
-                    }
-                    // Also once found: a stale or damaged depot folder (#80) can be replaced by another copy.
-                    Button(s.linux == nil ? "Choose Linux binaries…" : "Change Linux binaries…") {
-                        model.choose("Choose the depot_\(game.linuxDepot) folder of the Linux binaries",
-                                     expected: game.linuxFiles[0], valid: game.isLinuxDepot) { model.setLinux(game, $0) }
-                    }
-                    .disabled(model.phase == .installing)   // setup.sh already has its folder
-                }
-                if game.mapCompiler != nil, s.ready {
-                    let available = game.hasMapCompiler(s.linux)
-                    Toggle(available ? "Puzzle Maker: also build the map compilers (about \(mapCompilerMinutes) more minutes, 220 MB)"
-                                     : "Puzzle Maker: unavailable, no \((game.mapCompiler! as NSString).lastPathComponent) in these Linux binaries",
-                           isOn: Binding(get: { model.puzzleMaker && available }, set: { model.puzzleMaker = $0 }))
-                        .toggleStyle(.checkbox)
-                        .disabled(!available || !s.selected || model.phase == .installing)
-                        .help("Needed for Build and Play in Community Test Chambers. Without them the editor opens, but a chamber cannot be built.")
-                }
-            }
-            .padding(.leading, 20)
-            .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-}
-
-/// Vrai pendant `--snapshot` : ImageRenderer ne dessine pas le contenu d'une ScrollView.
-var renderingSnapshot = false
-
-struct ScrollIfLive<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        if renderingSnapshot { content } else { ScrollView { content } }
-    }
-}
-
-struct ContentView: View {
-    @ObservedObject var model: Installer
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(windowTitle).font(.title2.weight(.semibold))
-                Text("Builds native Mac apps from your own copies of the games on Steam. Nothing from the games is downloaded by this installer.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.bottom, 20)
-
-            // Les étapes défilent : avec plusieurs jeux et leurs messages
-            // (données manquantes, commande Steam), elles dépassent l'écran (#78).
-            ScrollIfLive {
-            VStack(alignment: .leading, spacing: 18) {
-                StepRow(number: 1, title: "Xcode command line tools", ok: model.tools) {
-                    if model.tools { Text("Installed.") } else {
-                        Text("Apple's compiler, needed to build the games (about 1 GB).")
-                        Button("Install…") { model.installTools() }
-                    }
-                }
-                StepRow(number: 2, title: "Games to build", ok: !model.chosen.isEmpty) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(allGames) { GameRow(model: model, game: $0) }
-                        Text("Half-Life 2 and Portal are experimental: they play on Mac, with fewer hours of testing.")
-                            .font(.caption)
-                    }
-                }
-                StepRow(number: 3, title: "Build", ok: model.phase == .done) {
-                    buildStatus
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.trailing, 12)
-            }
-
-            Spacer(minLength: 16)
-            footer
-        }
-        .padding(24)
-        .frame(width: 600)
-        .frame(minHeight: renderingSnapshot ? 600 : 420, idealHeight: renderingSnapshot ? nil : 720,
-               maxHeight: renderingSnapshot ? nil : .infinity)
-    }
-
-    @ViewBuilder var buildStatus: some View {
-        switch model.phase {
-        case .ready:
-            let games = model.chosen
-            Text(games.isEmpty ? "Tick at least one game found above."
-                 : "About \(model.minutes) minutes the first time and \(5 * games.count) GB of disk. Re-running later only rebuilds what changed.")
-        case .installing:
-            ProgressView(value: model.progress)
-            Text(model.step).lineLimit(1)
-        case .done:
-            Text("\(model.built.map { "“\($0.appName)”" }.joined(separator: " and ")) \(model.built.count > 1 ? "are" : "is") in your Applications folder. Open Steam with the account that owns \(model.built.count > 1 ? "the games, then open an app" : "the game, then open the app").")
-                .fixedSize(horizontal: false, vertical: true)
-            ForEach(model.warnings, id: \.self) { Text("⚠︎ " + $0).foregroundStyle(.orange) }
-        case .failed(let message):
-            Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    var footer: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if model.showLog {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(model.log.suffix(400).joined(separator: "\n"))
-                            .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).id("end")
-                    }
-                    .frame(height: 140)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
-                    .onChange(of: model.log.count) { _ in proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
-            HStack {
-                Button(model.showLog ? "Hide details" : "Show details") { model.showLog.toggle() }
-                    .buttonStyle(.link)
-                Spacer()
-                switch model.phase {
-                case .installing:
-                    Button("Stop") { model.cancel() }
-                case .done:
-                    Button("Rebuild") { model.install() }
-                    ForEach(model.built) { game in
-                        Button("Open \(game.title)") { model.open(game) }
-                    }
-                default:
-                    Button(model.phase == .ready ? "Build" : "Try again") { model.install() }
-                        .keyboardShortcut(.defaultAction).disabled(!model.canInstall)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - App
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-}
-
-struct InstallerApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var model = Installer()
-    var body: some Scene {
-        WindowGroup(windowTitle) {
-            ContentView(model: model).onAppear { model.startWatching() }
-        }
-        .defaultSize(width: 600, height: 720)
-        .windowResizability(.contentSize)
-    }
-}
-
-@MainActor
-func snapshot(to path: String, state: String) {
-    renderingSnapshot = true
-    let model = Installer()
-    model.tools = state != "empty"
-    if state != "empty" {
-        model.states["portal2"] = GameState(game: steamSupport.appendingPathComponent("steamapps/common/Portal 2"),
-                                            linux: state == "missing" ? nil : URL(fileURLWithPath: "/depot_661"), selected: state != "missing")
-        model.states["portal1"] = GameState(game: steamSupport.appendingPathComponent("steamapps/common/Portal"),
-                                            linux: state == "missing" ? nil : URL(fileURLWithPath: "/depot_404"),
-                                            selected: state != "missing")
-        model.states["hl2"] = GameState(game: steamSupport.appendingPathComponent("steamapps/common/Half-Life 2"),
-                                        linux: state == "missing" ? nil : URL(fileURLWithPath: "/depot_224"), selected: state != "missing")
-        model.states["mel"] = GameState(game: steamSupport.appendingPathComponent("steamapps/common/Portal Stories Mel"),
-                                        linux: state == "missing" ? nil : URL(fileURLWithPath: "/depot_317404"),
-                                        selected: state != "missing")
-    }
-    switch state {
-    case "incomplete":
-        model.states["portal2"]?.dataIssue = "Incomplete game data: portal2_dlc2/scripts/editoritems.txt is missing, unreadable or empty. An empty placeholder does not help. In Steam, verify the integrity of Portal 2's files (Properties > Installed Files), choose a complete game folder, or download the game data below:"
-        model.states["portal2"]?.selected = false
-    case "puzzlemaker": model.puzzleMaker = true
-    case "building": model.phase = .installing
-        model.step = "Recompiling Portal 2 (about 10 minutes the first time, seconds afterwards)"; model.progress = 0.25
-        model.showLog = true; model.log = ["==> Preparing the Linux modules of Portal 2", "[lift] engine.so: 41 233 functions", "[cc] 312/1024"]
-    case "done": model.phase = .done
-        for id in ["portal2", "hl2", "portal1", "mel"] { model.states[id]?.built = true }
-    case "failed": model.phase = .failed("Half-Life 2: lib/libSDL2.dylib not found")
-    default: break
-    }
-    let renderer = ImageRenderer(content: ContentView(model: model).background(Color(nsColor: .windowBackgroundColor)))
-    renderer.scale = 2
-    guard let image = renderer.nsImage, let tiff = image.tiffRepresentation,
-          let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
-        print("snapshot failed"); exit(1)
-    }
-    try? png.write(to: URL(fileURLWithPath: path))
-}
-
 @main
 enum Main {
     static func main() {
         let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
-            MainActor.assumeIsolated { snapshot(to: args[i + 1], state: i + 2 < args.count ? args[i + 2] : "ready") }
-            return
-        }
-        if args.contains("--self-test") {
-            var p = 0.0
-            for line in ["==> Checking tools", "==> Recompiling Portal 2", "  lifted 40/80 jobs: 1 functions", "  compiled 33/330 files, 12 s",
-                         "==> Recompiling again", "==> Creating ~/Applications/Portal 2 Natif.app"] {
-                p = Installer.progress(after: line, from: p)
-                print(String(format: "%.3f", p), line)
+        if let i = args.firstIndex(of: "--demo") {
+            guard i + 1 < args.count, let demo = Demo(args: Array(args[(i + 1)...])) else {
+                print("usage: installer --demo \(Demo.screens.joined(separator: "|")) [--appearance light|dark] [--front]")
+                exit(2)
             }
-            p = 0.0
-            for line in ["==> Recompiling Portal 2", "  compiled 330/330 files, 600 s", "==> Building the Puzzle Maker map compilers",
-                         "  lifted 4/4 jobs: 1 functions", "  compiled 50/100 files, 60 s", "==> Creating ~/Applications/Portal 2 Natif.app"] {
-                p = Installer.progress(after: line, from: p, mapCompilers: true)
-                print(String(format: "%.3f", p), line, "(map compilers)")
-            }
-            return
+            Demo.current = demo
         }
+        if args.contains("--self-test") { MainActor.assumeIsolated { selfTest() }; return }
         if args.contains("--unpack") {   // tests: unpack into sourceDir and exit
             do { try unpackSource(); print("unpacked into", sourceDir.path) } catch { print("error:", error.localizedDescription); exit(1) }
             return
