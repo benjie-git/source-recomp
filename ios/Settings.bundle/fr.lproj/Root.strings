@@ -48,7 +48,7 @@
 "Swap left and right" = "Inverser gauche et droite";
 "Portal buttons" = "Boutons de portail";
 "LAN co-op" = "Coopération LAN";
-"Shows the Join LAN Game button in menus. It finds a Mac hosting a co-op map on the local network, downloads missing maps and assets, and joins the game. Off by default." = "Affiche le bouton Rejoindre une partie LAN dans les menus. Il trouve un Mac qui héberge une carte coopérative sur le réseau local, télécharge les cartes et ressources manquantes, puis rejoint la partie. Désactivé par défaut.";
+"Shows the LAN Co-op button in menus. It finds a Mac hosting a co-op map on the local network, downloads missing maps and assets, and joins the game. Off by default." = "Affiche le bouton LAN Co-op dans les menus. Il trouve un Mac qui héberge une carte coopérative sur le réseau local, télécharge les cartes et ressources manquantes, puis rejoint la partie. Désactivé par défaut.";
 "Enable LAN co-op" = "Activer la coopération LAN";
 
 "Join LAN Game" = "Rejoindre une partie LAN";

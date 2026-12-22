@@ -81,9 +81,11 @@ def system_language():
     return None
 
 
-# Folder of gameui_<language>.txt per game (tools/games.py names); this script
-# is copied into the apps, so it stays standalone.
-RESOURCES = {'portal2': 'portal2/resource', 'hl2': 'hl2/resource'}
+# Folders that may hold gameui_<language>.txt per game (tools/games.py names);
+# this script is copied into the apps, so it stays standalone. Portal ships the
+# Half-Life 2 base next to its own mod folder, so both are tried.
+RESOURCES = {'portal2': ('portal2/resource',), 'hl2': ('hl2/resource',),
+             'portal1': ('hl2/resource', 'portal/resource')}
 
 
 def acf_candidates(game_root, appid=620):
@@ -97,8 +99,9 @@ def acf_candidates(game_root, appid=620):
 def installed(language, game_root, game='portal2'):
     """True when the game holds this language's text (English is always there)."""
     if language == 'english': return True
-    folder = RESOURCES.get(game, RESOURCES['portal2'])
-    return bool(game_root) and (Path(game_root) / folder / f'gameui_{language}.txt').is_file()
+    folders = RESOURCES.get(game, RESOURCES['portal2'])
+    return bool(game_root) and any((Path(game_root) / folder / f'gameui_{language}.txt').is_file()
+                                   for folder in folders)
 
 
 def explicit_language(arguments):

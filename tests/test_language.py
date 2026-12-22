@@ -92,6 +92,17 @@ class LanguageTests(unittest.TestCase):
             self.assertEqual(language.language_args(config, ['-game', 'hl2_complete'])[1], 'french')
             self.assertEqual(language.language_args(config, ['-language', 'german']), [])
 
+    def test_portal_finds_its_text_in_either_folder(self):
+        # Regression: Portal was not listed, so the app looked for portal2/resource and stayed in english.
+        for folder in ('hl2/resource', 'portal/resource'):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / folder).mkdir(parents=True)
+                (Path(tmp) / folder / 'gameui_french.txt').write_text('x')
+                config = {'game': 'portal1', 'game_root': tmp, 'steam_appid': 400}
+                self.assertTrue(language.installed('french', tmp, 'portal1'))
+                self.assertFalse(language.installed('german', tmp, 'portal1'))
+                self.assertEqual(language.choose(env={'P2_LANGUAGE': 'french'}, config=config)[0], 'french')
+
 
 if __name__ == '__main__':
     unittest.main()

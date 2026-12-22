@@ -352,7 +352,7 @@
 		</dict>
 		<dict>
 			<key>FooterText</key>
-			<string>Shows the Join LAN Game button in menus. It finds a Mac hosting a co-op map on the local network, downloads missing maps and assets, and joins the game. Off by default.</string>
+			<string>Shows the LAN Co-op button in menus. It finds a Mac hosting a co-op map on the local network, downloads missing maps and assets, and joins the game. Off by default.</string>
 			<key>Title</key>
 			<string>LAN co-op</string>
 			<key>Type</key>
