@@ -297,6 +297,17 @@ void rt_heap_info(uint32_t *arena, uint32_t *used, uint32_t *free_bytes, uint32_
     os_unfair_lock_unlock(&lock);
 }
 
+// Octets que le tas peut encore servir avant HEAP_END (hors fragmentation) :
+// le pont Steam s'en sert pour ne pas lancer de téléchargement Workshop qui
+// épuiserait le tas (#72).
+uint32_t rt_heap_headroom(void) {
+    os_unfair_lock_lock(&lock);
+    uint64_t capacity = HEAP_END - HEAP_BEGIN;
+    uint32_t result = live_bytes >= capacity ? 0 : (uint32_t)(capacity - live_bytes);
+    os_unfair_lock_unlock(&lock);
+    return result;
+}
+
 size_t rt_heap_table_capacity(void) {
     os_unfair_lock_lock(&lock);
     size_t capacity = table_capacity;

@@ -428,6 +428,7 @@ MTLD3D_CONFIG=render.scale=0.75 "$HOME/Applications/Portal 2 Natif.app/Contents/
 | `P2_TRACE_STAT=1` | every `stat`/`lstat` call and its result |
 | `P2_TRACE_FILES=<text>` | file opens, deletions and renames whose path contains the text |
 | `P2_TRACE_MMAP=1` | failed `mmap` and `malloc` calls with the arena and mapped sizes |
+| `P2_UGC_HEAP_RESERVE_MB=<n>` | guest heap kept free by refusing new Workshop downloads (256 by default, 1024 at most, `0` disables the check); a refusal logs `steam: Workshop download … not started` |
 
 **Generated code and crashes**
 

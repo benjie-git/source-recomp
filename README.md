@@ -341,9 +341,11 @@ For Half-Life 2 and Portal they come with the Linux binaries.
 
 At startup, Portal 2 downloads every chamber you subscribed to and keeps them
 in memory (#72). The recompiled game has about 1.5 GB for that and everything
-else. Each launch saves some chambers to disk and later launches skip them, so
-start the game again until it stops happening, or unsubscribe from chambers you
-no longer play.
+else. New downloads are refused once less than 256 MB is left
+(`steam: Workshop download … not started` in the log), and the next launch
+fetches the rest. If it still runs out, restart the game (chambers already on
+disk are skipped), raise `P2_UGC_HEAP_RESERVE_MB`, or unsubscribe from chambers
+you no longer play.
 
 </details>
 
