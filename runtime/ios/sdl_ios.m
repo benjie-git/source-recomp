@@ -9,6 +9,7 @@
 #include <string.h>
 #include "lifecycle_ios.h"
 #include "scene_ios.h"
+#include "lan_ui.h"
 #include "settings.h"
 
 // Échelle points -> pixels. Sur simulateur (rendu OpenGL ES logiciel,
@@ -87,6 +88,7 @@ SDL_Window *rt_ios_create_window(const char *title, int x, int y, int w, int h, 
     rt_ios_scene_adopt(window);
     game_window = window;
     rt_ios_touch_controls_attach(window);   // commandes tactiles (touch_controls.m)
+    rt_ios_lan_ui_attach(window);           // LAN co-op (lan_ui.m), au-dessus
     return window;
 }
 void rt_ios_get_window_size(SDL_Window *window, int *w, int *h) {

@@ -3,7 +3,9 @@
 #include "checks.h"
 #include <ctype.h>
 #include "posix.h"
+#include "game_profile.h"
 #include "game_data.h"
+#include "lan_session.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -104,6 +106,76 @@ static void cleanup(void) {
     char command[PATH_MAX + 16]; snprintf(command, sizeof(command), "rm -rf '%s'", root);
     assert(!system(command));
 }
+
+RT_CHECK(posix_lan_overlay_only_during_session) {
+    setup();
+    char path[PATH_MAX];
+    // Game-root paths include the mod folder ("portal2/..."), just like the
+    // real depot; the LAN overlay itself mirrors the mod root.
+    snprintf(path, sizeof(path), "%s/portal2", game); assert(!mkdir(path, 0755));
+    snprintf(path, sizeof(path), "%s/portal2/maps", game); assert(!mkdir(path, 0755));
+    put(game, "portal2/maps/mp_coop_lan.bsp", "game-map");
+    put(game, "portal2/maps/base.bsp", "base");
+    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/maps", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "portal2/maps/other.bsp", "user");
+    char received[PATH_MAX];
+    snprintf(received, sizeof(received), "%s/portal2/lan_coop/received", user);
+    snprintf(path, sizeof(path), "%s/portal2/lan_coop", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    assert(!mkdir(received, 0755));
+    snprintf(path, sizeof(path), "%s/maps", received); assert(!mkdir(path, 0755));
+    put(received, "maps/mp_coop_lan.bsp", "received-map");
+    put(received, "maps/extra.bsp", "extra");
+    char gp[PATH_MAX]; snprintf(gp, sizeof(gp), "%s", game_path("portal2/maps/mp_coop_lan.bsp"));
+    char buf[64];
+    assert(!rt_paths_lan_overlay_active());
+    const char *resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
+    char names[256];
+    listing("portal2/maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
+    // The overlay cannot point outside the user data root.
+    assert(rt_paths_lan_overlay_activate(game) < 0);
+    assert(rt_lan_overlay_session_begin_at(received, 1000) == 0 && rt_paths_lan_overlay_active());
+    resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "received-map"));
+    listing("portal2/maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,extra.bsp,mp_coop_lan.bsp,other.bsp"));
+    // Pause/loading do not end a connected LAN session; only a real disconnect
+    // does, and even then the session survives until the main menu is visible
+    // plus the grace period: unmounting mid-shutdown leaves the old map's
+    // audio looping in the main menu.
+    rt_lan_overlay_session_tick_at(1, 0, 1100);
+    rt_lan_overlay_session_tick_at(1, 1, 1000000000000ull);
+    assert(rt_paths_lan_overlay_active());
+    rt_lan_overlay_session_tick_at(0, 0, 1000000000001ull);
+    assert(rt_paths_lan_overlay_active());   // disconnected, menu not shown yet
+    rt_lan_overlay_session_tick_at(0, 0, 1000000001002ull);
+    assert(rt_paths_lan_overlay_active());
+    rt_lan_overlay_session_tick_at(0, 1, 1000000001003ull);   // main menu appears
+    assert(rt_paths_lan_overlay_active());   // grace period
+    rt_lan_overlay_session_tick_at(0, 1, 1000000002004ull);
+    assert(!rt_paths_lan_overlay_active());
+    resolved = rt_read_path(gp);
+    assert(resolved); slurp(resolved, buf, sizeof(buf)); assert(!strcmp(buf, "game-map"));
+    listing("portal2/maps", 0, names, sizeof(names));
+    assert(!strcmp(names, "base.bsp,mp_coop_lan.bsp,other.bsp"));
+    // Safety net: a disconnect with the menu never becoming visible ends the
+    // session after the disconnect cap.
+    assert(rt_lan_overlay_session_begin_at(received, 2000) == 0);
+    rt_lan_overlay_session_tick_at(0, 0, 61000);
+    assert(rt_paths_lan_overlay_active());
+    rt_lan_overlay_session_tick_at(0, 0, 63001);
+    assert(!rt_paths_lan_overlay_active());
+    // A session that never connects is dropped after the pending timeout.
+    assert(rt_lan_overlay_session_begin_at(received, 70000) == 0);
+    rt_lan_overlay_session_tick_at(0, 0, 128000);
+    assert(rt_paths_lan_overlay_active());
+    rt_lan_overlay_session_tick_at(0, 0, 131001);
+    assert(!rt_paths_lan_overlay_active());
+    cleanup();
+}
+
 
 RT_CHECK(posix_errno_table_is_linux) {
     assert(rt_linux_errno(EAGAIN) == 11 && rt_linux_errno(EDEADLK) == 35);
@@ -557,6 +629,28 @@ RT_CHECK(posix_windows_binaries_of_game_copy_are_invisible) {
     }
     rt_dir_entries_free(entries, count);
     assert(!asi && !dll && exe && x);
+}
+
+RT_CHECK(posix_client_dll_presence) {
+    setup();
+    rt_game_profile_set_current("portal2");
+    char path[PATH_MAX];
+    assert(!rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/bin", user); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(user, "portal2/bin/client.dll", "real-client-dll");
+    assert(rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2/bin/client.dll", user); unlink(path);
+    assert(!rt_client_dll_present());
+    snprintf(path, sizeof(path), "%s/portal2", game); assert(!mkdir(path, 0755) || errno == EEXIST);
+    snprintf(path, sizeof(path), "%s/portal2/bin", game); assert(!mkdir(path, 0755) || errno == EEXIST);
+    put(game, "portal2/bin/client.dll", "real-client-dll");
+    assert(rt_client_dll_present());
+    rt_game_profile_set_current("hl2");
+    snprintf(path, sizeof(path), "%s/portal2/bin/client.dll", game); unlink(path);
+    assert(rt_client_dll_present()); // other games have no client.dll requirement
+    rt_game_profile_set_current("portal2");
+    cleanup();
 }
 
 extern const uint8_t testpe_file[];

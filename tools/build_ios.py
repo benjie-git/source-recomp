@@ -33,6 +33,7 @@ from ios_bundle_id import bundle_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_game
+import client_dll
 import games
 import language
 import localconfig
@@ -89,6 +90,7 @@ def main():
     if tuple(int(n) for n in sdk_version.split('.')[:2]) < (27, 1):
         print(f"attention : SDK {target['sdk']} {sdk_version} (< 27.1) : l'iPhone Duo affichera l'app dans un "
               "cadre de compatibilité ; Xcode 27.1 ou plus pour la prendre en charge.", file=sys.stderr)
+    client_dll.install_or_warn(config)
     started = time.time()
     problem = build_game.gameprep.prep_problem(config, args.layout.parent)
     if problem:
@@ -111,7 +113,8 @@ def main():
     units = [(str(p), runtime_flags + (static if p.name == 'd3d9.c' else [])) for p in sorted(Path('runtime').glob('*.c'))]
     units += [(str(p), runtime_flags) for p in sorted(Path('runtime/ios').glob('*.c'))]
     units += [(str(p), runtime_flags + static + ['-fobjc-arc']) for p in sorted(Path('runtime/ios').glob('*.m'))]
-    units.append(('src/main.c', runtime_flags + ['-Dmain=p2_main', f'-DRT_GAME_PROGRAM="{game["program"]}"']))
+    units.append(('src/main.c', runtime_flags + ['-Dmain=p2_main', f'-DRT_GAME_PROGRAM="{game["program"]}"',
+                                                 f'-DRT_GAME_NAME="{game["name"]}"']))
     units.append(('ios/main_ios.c', runtime_flags))
     units += [(str(sources / name), generated_flags) for name in sorted(manifest['shards'])]
     units.append((str(sources / 'dispatch.c'), generated_flags))

@@ -20,10 +20,11 @@ RT_CHECK(ios_settings_become_environment) {
     clear_env();
     Pref prefs[] = {{"P2ResolutionScale", "1.5"}, {"P2ShowFPS", "0"}, {"P2BackTap", "1"}, {"P2TouchControls", "auto"},
                     {"P2PortalButtons", "1"}, {"P2Log", "0"}, {"P2BackTapInvert", "1"}, {"P2Renderer", "d3d9"},
-                    {"P2BackTapRecord", "1"}, {"P2Haptics", "0"}, {"P2MaxFPS", "40"}, {"P2PowerSave", "0"}, {"P2Upscale", "0.75"}, {NULL, NULL}};
+                    {"P2BackTapRecord", "1"}, {"P2Haptics", "0"}, {"P2MaxFPS", "40"}, {"P2PowerSave", "0"}, {"P2Upscale", "0.75"},
+                    {"P2LanCoop", "1"}, {NULL, NULL}};
     char summary[512];
     int n = rt_ios_settings_apply(fake_get, prefs, summary, sizeof(summary));
-    assert(n == 11);
+    assert(n == 12);
     assert(!strcmp(getenv("P2_IOS_UPSCALE"), "0.75"));
     assert(!strcmp(getenv("P2_IOS_MAX_FPS"), "40"));
     assert(!strcmp(getenv("P2_IOS_POWER_SAVE"), "0"));           // économie d'énergie automatique coupée
@@ -35,6 +36,7 @@ RT_CHECK(ios_settings_become_environment) {
     assert(!strcmp(getenv("P2_BACKTAP"), "1"));
     assert(!strcmp(getenv("P2_BACKTAP_INVERT"), "1"));
     assert(!strcmp(getenv("P2_PORTAL_BUTTONS"), "1"));
+    assert(!strcmp(getenv("P2_LAN_UI"), "1"));                   // coopération LAN activée
     assert(!getenv("P2_TOUCH_CONTROLS"));                         // « auto » : défaut du code
     assert(!getenv("P2_LOG_FILE"));                               // journal éteint : aucune variable
     assert(!getenv("P2_TOUCH_LOOK"));                             // jamais touché

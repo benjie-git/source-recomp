@@ -333,6 +333,34 @@ The page is in English, and in French on a device set to French
 | Portal buttons | `P2_PORTAL_BUTTONS` | automatic (when back taps are off), always, never |
 | Record taps | `P2_BACKTAP_RAW=Documents/backtap/` | off; see [backtap.md](backtap.md) |
 | Log | `P2_LOG_FILE=Documents/game.log` | |
+| LAN Co-op | key `P2LanCoop` / `P2_LAN_UI` | off by default; shows the **LAN Co-op** panel and button; see below |
+
+### LAN co-op (Portal 2)
+
+LAN Co-op is off by default. Turn on **LAN Co-op** in Settings > Portal 2 (or
+set the environment variable `P2_LAN_UI=1` for launches/device tests) to show
+the **LAN Co-op** panel and **Join LAN Game** button in the game menus; the
+setting (`P2LanCoop` key, falling back to `P2_LAN_UI`) is read live when the
+panel is shown. `P2_LAN_UI=0` disables the environment fallback. The panel
+follows the same layout as the Mac LAN Co-op panel, with **Host** and
+**Join** tabs.
+
+- **Host**: the **Built-in maps** tab lists Portal 2's built-in co-op levels,
+  discovered from the installed VPK files; hosting one needs no file transfer
+  or HTTP server. The **Workshop maps** tab lists maps previously downloaded
+  from another LAN host (iOS cannot browse or download Steam Workshop items);
+  hosting one serves missing files over LAN until the client has finished
+  downloading, then closes the HTTP server and starts the map. **Host
+  selected** shows a pairing code and keeps the panel open while waiting for
+  the client; the code must be entered on the joining device.
+- **Join**: nearby hosts appear through Bonjour, with a manual address field
+  as fallback. Select a host, enter its pairing code and tap **Download &
+  Join**. The panel shows progress with a Cancel button, downloads the
+  required files into the app's LAN-only `lan_coop/received` folder (exposed
+  only during a LAN session, never to single-player), records the map in the
+  Workshop maps list, and connects automatically. While hosting, joining is disabled
+  and the device's own host is hidden from the nearby list. Allow the iOS
+  local network permission prompt the first time.
 
 ### Frame rate cap
 

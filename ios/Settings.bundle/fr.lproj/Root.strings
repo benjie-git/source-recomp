@@ -47,6 +47,11 @@
 "High" = "Élevée";
 "Swap left and right" = "Inverser gauche et droite";
 "Portal buttons" = "Boutons de portail";
+"LAN co-op" = "Coopération LAN";
+"Shows the Join LAN Game button in menus. It finds a Mac hosting a co-op map on the local network, downloads missing maps and assets, and joins the game. Off by default." = "Affiche le bouton Rejoindre une partie LAN dans les menus. Il trouve un Mac qui héberge une carte coopérative sur le réseau local, télécharge les cartes et ressources manquantes, puis rejoint la partie. Désactivé par défaut.";
+"Enable LAN co-op" = "Activer la coopération LAN";
+
+"Join LAN Game" = "Rejoindre une partie LAN";
 "Diagnostics" = "Diagnostic";
 "Writes the game log to Documents/game.log (visible in the Files app)." = "Écrit le journal du jeu dans Documents/game.log (visible dans l'app Fichiers).";
 "Log" = "Journal";
