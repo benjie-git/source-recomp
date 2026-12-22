@@ -468,9 +468,11 @@ Details, manual setup and what differs from Portal 2:
 - **"OUT OF MEMORY" on the first launch, with many Workshop chambers**:
   Portal 2 downloads every chamber you subscribed to at startup and keeps
   them in memory (as reported in #72); the recompiled game has about 1.5 GB for
-  that and everything else. Each launch saves some chambers to disk
-  and later launches skip them, so starting again until it stops happening
-  works; unsubscribing from chambers you no longer play avoids it.
+  that and everything else. New downloads are refused once less than 256 MB
+  is left (`steam: Workshop download … not started` in the log), and the next
+  launch fetches the rest. If it still runs out, restart the game (chambers
+  already on disk are skipped), raise `P2_UGC_HEAP_RESERVE_MB`, or unsubscribe
+  from chambers you no longer play.
 - **iPhone app stops launching after a week**: free Apple accounts give
   7-day profiles and allow 3 sideloaded apps; re-run `./setup.sh --ios`.
 - **Logs**: Mac, `~/Library/Logs/Portal2Natif.log` (and

@@ -338,6 +338,7 @@ Rows marked *OpenGL* do nothing on Metal.
 | `P2_TRACE_STAT=1` | every `stat`/`lstat` call and its result |
 | `P2_TRACE_FILES=<text>` | file opens, deletions and renames whose path contains the text |
 | `P2_TRACE_MMAP=1` | failed `mmap` and `malloc` calls with the arena and mapped sizes |
+| `P2_UGC_HEAP_RESERVE_MB=<n>` | guest heap kept free by refusing new Workshop downloads (256 by default, 1024 at most, `0` disables the check); a refusal logs `steam: Workshop download … not started` |
 | `P2_WATCH_CALL=0x<address>` | arguments of a guest call (needs `--traced-calls`, see [fast-path.md](fast-path.md)) |
 | `P2_GUEST_CPUS=<n>` | number of CPUs reported to the game (1 by default, up to 16; 2 or 4 measured slower) |
 | `P2_NATIVE_<NAME>=0` | restores the translated function behind a native replacement (`PATHMATCH`, ... in `tools/lift.py` `NATIVE_OVERRIDES`) |
