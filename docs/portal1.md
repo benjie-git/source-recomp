@@ -1,159 +1,150 @@
 # Portal (experimental)
 
-The same pipeline also recompiles **Portal** (Steam app 400, the Source 2013
-Linux build, mod `portal`). It is experimental: the Mac app starts, plays the
-first chambers and renders on Metal or OpenGL, but only the first chambers
-have been tested and the indirect call roots are still being discovered. The
-iPhone app installs, starts and renders in a short session of ours, and a
-user played it up to chamber 16 on an iPhone 18 Pro
-([#53](https://github.com/kanapitsas/source-recomp/issues/53)).
+The native Mac and iPhone apps for **Portal** (Steam app 400, the Source 2013
+Linux build, mod `portal`).
 
-**You must own Portal.** As for Portal 2, everything is generated from your
-own copy and nothing from Valve is in this repository. The app and the
-generated code contain Valve's game: keep them for yourself.
+| Platform | State |
+|---|---|
+| Mac | Starts, plays the first chamber and loads six more, on Metal or OpenGL. Later chambers are untested and may crash |
+| iPhone | A user played up to chamber 16 on an iPhone 18 Pro ([#53](https://github.com/kanapitsas/source-recomp/issues/53)); our own test is a short session |
+
+> [!IMPORTANT]
+> **You must own Portal.** Everything is generated from your own copy and
+> nothing from Valve is in this repository. Keep the app and the generated code
+> for yourself.
 
 ## Install
 
-You need what Portal 2 needs (see the [README](../README.md#what-you-need)),
-Portal's game data and its Linux binaries (two separate downloads):
+You need [what Portal 2 needs](../README.md#what-you-need), plus:
 
-1. Install Portal with Steam (the version with `portal/` and `platform/`), or
-   open the Steam console (`open steam://open/console`) and type
-   `download_depot 400 401` to download its game data. Wait for "Depot
-   download complete". Your saves and progress from Steam Cloud need the
-   Steam install: Steam syncs them into the folder of the game it installed,
-   which the app reads, and a `depot_401` folder has none. If you built from
-   `depot_401` first, install Portal with Steam, then pass that folder to
-   `setup.sh` (or pick it in the installer): run again without a path, it
-   keeps the folder it used before.
-2. Open the Steam console and type `download_depot 400 404` (about 150 MB).
-   Wait for "Depot download complete". The June 2013 Linux build (a 5 KB
-   `hl2_linux`, `bin/shaderapidx9.so`, no `bin/shaderapivk.so`) is **not**
-   supported and `setup.sh` refuses it with that download command.
-3. Tick Portal in the Natif Installer, or run `./setup.sh --game portal1`
-   (`./setup.sh` alone builds every game found) in a checkout, the same one
-   as Portal 2 if you have it ([README](../README.md#install-on-mac)).
-   Without paths, it finds the game in
-   `~/Library/Application Support/Steam/steamapps/common/Portal` or
-   `depot_401`, and the Linux binaries in `depot_404`, where
-   `download_depot` put them; otherwise pass them:
-   `./setup.sh --game portal1 "/path/to/Portal" "/path/to/depot_404"`.
+1. **The game data.** Install Portal with Steam (the version with `portal/` and
+   `platform/`).
+2. **The Linux binaries.** Open the Steam console
+   (`open steam://open/console`), type `download_depot 400 404` (about 150 MB)
+   and wait for "Depot download complete". The older June 2013 Linux build (a
+   5 KB `hl2_linux`, no `bin/shaderapivk.so`) is not supported, and `setup.sh`
+   refuses it.
+3. **The app.** Tick Portal in the Natif Installer, or run
+   `./setup.sh --game portal1` in a [checkout](../README.md#install-on-mac),
+   the same one as Portal 2 if you have it. The first build takes about 10
+   minutes and a few GB.
 
-What differs from the Portal 2 install: `setup.sh` downloads Valve's
-`libsteam_api.dylib` from Steamworks.NET 2024.8.0 (Portal asks the SDK 1.60
-interfaces, like Half-Life 2), builds in `build/portal1` (about 10 minutes
-and a few GB the first time; Portal 2's `build/game` is left alone) and
-creates `~/Applications/Portal Natif.app`. Open Steam with the account that
-owns Portal, then open the app.
+Then open Steam with the account that owns Portal, and open
+`~/Applications/Portal Natif.app`.
+
+<details>
+<summary>Without a Steam install, or with folders in another place</summary>
+
+`download_depot 400 401` in the Steam console downloads the game data too, but
+without your saves and progress from Steam Cloud: Steam syncs them into the
+folder of the game it installed, which the app reads.
+
+If you built from `depot_401` first and installed Portal later, pass the Steam
+folder to `setup.sh` (or pick it in the installer): run again without a path,
+it keeps the folder it used before.
+
+`setup.sh` looks in `~/Library/Application Support/Steam/steamapps/common/Portal`
+or `depot_401`, and in `depot_404`. Otherwise pass the folders:
+
+```sh
+./setup.sh --game portal1 "/path/to/Portal" "/path/to/depot_404"
+```
+
+</details>
 
 - Saves and settings: `~/Library/Application Support/Portal Natif/userdata`.
 - Log: `~/Library/Logs/PortalNatif.log`.
-- Renderer: **Metal** when the Metal library is there, as for Portal 2. To force
-  OpenGL: `open --env P2_RENDERER=opengl -a "Portal Natif"`.
-- `./uninstall.sh` offers to remove the Portal app and, if you confirm, its
-  saves, with separate questions for the other games.
+- To force OpenGL: `open --env P2_RENDERER=opengl -a "Portal Natif"`.
+- The game stays in English unless you
+  [pass `-language`](usage.md#game-language).
+- `./uninstall.sh` asks about this app and its saves separately from the other
+  games.
 
-## What differs from Portal 2
+## iPhone
 
-- **Game profile** (`tools/games.py`): program `hl2_linux`, game libraries
-  under `bin/` and `portal/bin/`, roots in `config/portal1-roots.json` (three
-  found so far), app name, log, data folder, and build paths: `build/portal1`
-  (prep, gen, obj, `launch.log`) and the binary `build/portal1/portal1-native`
-  (also its name in the app). The tools pick it with `--game portal1` (or
-  `P2_GAME=portal1`).
-- **Linux binaries**: depot 404, built like Half-Life 2's depot 224, with
-  Miles' plugins (`bin/linux32/mssmp3.asi`, `mssmixer.mix`, `binkawin.asi`):
-  Portal 1's sound and voices come from the Linux depot, not from the game
-  folder, which is why the iPhone copy leaves `bin/` out and takes the whole
-  Linux depot instead.
-- **Steamworks**: SDK 1.60 interfaces, newer than Portal 2's and the same
-  set as Half-Life 2's (`SteamClient021`, `SteamUser023`, `SteamUtils010`,
-  ...). The bridge calls them by vtable slot against Valve's
-  `libsteam_api.dylib` from Steamworks.NET 2024.8.0 (`steam_api_dylib` in the
-  config). See [steam.md](steam.md).
-- **Toolchain**: the same Source 2013 engine as Half-Life 2's recent depot,
-  so the same D3D9 bridge (`shaderapivk.so` creates Direct3D through
-  `Direct3DCreate9Ex`) applies; without the Metal library the game uses OpenGL.
-- **No portal gun upgrade**: Portal 1 keeps the dual portal gun for most of
-  the game, so Portal 2's touch layout (both portal buttons, back taps fire)
-  fits as it is.
+```sh
+./setup.sh --game portal1 --ios
+```
 
-## Manual setup
+This builds the Mac app, then the iPhone app ("Portal" on the home screen, next
+to Portal 2's and Half-Life 2's), installs it and copies about 4 GB of data. The
+steps by hand are in [ios.md](ios.md#portal).
 
-The `config/local.json` sample and the `gameprep` → `build_game` →
-`make_app`/`run_game` sequence are in [usage.md](usage.md#manual-build): add
-`--game portal1` to each command. Portal's keys (`game_root`, `linux_root`,
-`steam_api_dylib`, `steam_appid` 400, `depot_id` 404) go under
-`games.portal1`.
+The touch layout and the Settings page are Portal 2's: both portal buttons, and
+back taps fire the portals.
+
+> [!TIP]
+> If back taps don't fire reliably, try Settings > Portal > Tap sensitivity.
+> The thresholds were set on an iPhone 15 Pro Max, and a user found them
+> unreliable on an iPhone 18 Pro. A recording (Settings > Record taps,
+> [backtap.md](backtap.md)) helps us tune them.
+
+Saves are in the app's `Documents/portal-userdata`. `tools/ios_device.sh saves`
+is Portal 2 only, so copy them by hand for now.
+
+Two build messages are expected and harmless:
+
+- `PE plugin mssvoice.asi not found`: the voice chat codec, which a
+  single-player game does not need;
+- one function not compiled in `mssmixer.mix`: an indexed jump the lifter does
+  not decode. Half-Life 2 shows the same message, and its audio works.
 
 ## What was tested
 
-Tested from this checkout on a Mac with an M5 Max (12 November 2026):
+**Mac**, from this checkout on an M5 Max (12 November 2026):
 
-- the menu then `testchmb_a_00` (played from the app);
-- `testchmb_a_01` to `testchmb_a_05` and the later `testchmb_a_10`, each
-  started from the console with `+map` and left running 70 s: the map loads,
-  the game loop runs, no `target not recompiled` and no crash (Metal, the
-  default; window hidden for the test);
-- the normal `env_cubemap` warnings from unbuilt maps are the only ones
-  worth noting.
+- the menu, then `testchmb_a_00`, played from the app;
+- `testchmb_a_01` to `testchmb_a_05` and `testchmb_a_10`, each started with
+  `+map` and left running 70 s: the map loads, the game loop runs, no
+  `target not recompiled` and no crash (Metal, window hidden). The only
+  warnings worth noting are the normal `env_cubemap` ones from unbuilt maps.
 
-Not tested: a playthrough, a chamber with energy balls, the advanced
-chambers, performance measurements, the Mac↔iPhone save copy (the cable
-`saves` command is Portal 2 only for now). The iPhone app was installed and
-launched in a short earlier session (menu and touch layout); we have not
-played a chamber on the phone ourselves (a user has, see [iPhone](#iphone)).
+**iPhone**:
 
-To reach a chamber without the menu, with Steam running:
+- by us: install, signing, launch, the menu and the touch layout in a short
+  session, no chamber;
+- by a user (#53, 23 November 2026): iPhone 18 Pro, iOS 27.3, built with Xcode
+  27.2 on a MacBook Air M5; played up to chamber 16 at a steady 60 fps without
+  a crash, with audio.
+
+**Not tested**: a full playthrough, chambers with energy balls, the advanced
+chambers, performance measurements.
+
+To reach a chamber without the menu, with Steam running (arguments after `--`
+go to the game):
 
 ```sh
 ~/Applications/Portal\ Natif.app/Contents/MacOS/launcher -- -novid +map testchmb_a_02
 ```
 
-(On the Mac app the arguments after `--` go to the game; they are not passed
-when opened from Finder.)
-
 ## Known limits
 
-- Indirect call targets are still being discovered; a crash ending with
-  `target not recompiled` means one more root. Please open an issue with the
-  end of `~/Library/Logs/PortalNatif.log` and where it happened.
-  `tools/discover_game.py --game portal1` finds them from real runs
-  (arguments after `--` go to the game, e.g. `+load <save>`).
+Indirect call targets are still being discovered. If a crash ends with
+`target not recompiled`, please open an issue with the end of the log and where
+it happened. `tools/discover_game.py --game portal1` finds them from real runs
+(arguments after `--` go to the game, e.g. `+load <save>`).
 
-## iPhone
+## Manual setup
 
-`./setup.sh --game portal1 --ios` builds the Mac app, then the iPhone app
-(`build/portal1/ios/device/Portal.app`, "Portal" on the home screen,
-identifier `local.portal1recomp.<team>` in `games.portal1.ios_bundle_id` of
-`config/local.json`, so it sits next to Portal 2's and Half-Life 2's),
-installs it and copies about 4 GB of data (`platform portal hl2`; the whole
-Linux depot comes along, about 150 MB, which is where the Miles plugins and
-the Steam stub need it). By hand, as for Portal 2:
+Follow the [manual build](usage.md#manual-build) with `--game portal1` on each
+command. Portal's keys (`game_root`, `linux_root`, `steam_api_dylib`,
+`steam_appid` 400, `depot_id` 404) go under `games.portal1` in
+`config/local.json`.
 
-```sh
-python3 tools/build_ios.py --game portal1 --target device --release --deps deps/ios-deps/device
-tools/ios_device.sh --game portal1 install && tools/ios_device.sh --game portal1 data
-```
+## What differs from Portal 2
 
-Saves live in the app's `Documents/portal-userdata`. The touch layout is
-Portal 2's (both portal buttons, back taps fire the portal; the Settings page
-is Portal 2's, Portals group included). `tools/ios_device.sh saves` is still
-Portal 2 only, so copying Portal's saves between the Mac and the phone is by
-hand for now. What we have checked on the phone: install, signing, launch,
-the menu and the touch layout in a short session; not a chamber.
-
-Reported by a user
-([#53](https://github.com/kanapitsas/source-recomp/issues/53), 23 November
-2026): iPhone 18 Pro, iOS 27.3, built with Xcode 27.2 on a MacBook Air M5;
-played up to chamber 16 at a steady 60 fps without a crash, with audio.
-Back taps did not fire the portals reliably there: the thresholds were
-calibrated on an iPhone 15 Pro Max, so try Settings > Portal > Tap
-sensitivity, and a recording (Settings > Record taps,
-[backtap.md](backtap.md)) helps us tune them.
-
-Two build messages are expected and harmless: `PE plugin mssvoice.asi not
-found` (the voice chat codec, missing from the reporter's depot 404; a
-single-player game does not need it) and one function not compiled in
-`mssmixer.mix` (an indexed jump the lifter does not decode; the same message
-appears for Half-Life 2, where audio works too).
+- **Game profile** (`tools/games.py`): program `hl2_linux`, game libraries
+  under `bin/` and `portal/bin/`, roots in `config/portal1-roots.json` (three
+  found so far), build in `build/portal1`.
+- **Linux binaries**: depot 404, built like Half-Life 2's depot 224. Sound and
+  voices come from its Miles plugins (`bin/linux32/mssmp3.asi`,
+  `mssmixer.mix`, `binkawin.asi`), not from the game folder. That is why the
+  iPhone copy leaves the game's `bin/` out and takes the whole Linux depot.
+- **Steamworks**: SDK 1.60 interfaces, the same set as Half-Life 2's
+  (`SteamClient021`, `SteamUser023`, `SteamUtils010`, ...), called by vtable
+  slot against the `libsteam_api.dylib` of Steamworks.NET 2024.8.0, which
+  `setup.sh` downloads. See [steam.md](steam.md).
+- **Renderer**: the same engine generation as Half-Life 2, so the same bridge
+  applies (`shaderapivk.so` creates Direct3D through `Direct3DCreate9Ex`).
+- **Portal gun**: Portal keeps the dual portal gun for most of the game, so
+  Portal 2's touch layout fits as it is.

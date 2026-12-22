@@ -1,9 +1,11 @@
 # i386 → C translator coverage (audit of October 25, 2026)
 
-Portal 2 only, before `shaderapivk.so` was added. For Half-Life 2, pass
-`--layout build/hl2/prep/layout.json`.
+> [!NOTE]
+> Dated snapshot: Portal 2 only, before `shaderapivk.so` was added. The lifter
+> translated all 115,745 functions it had discovered. That says nothing about
+> indirect targets it did not discover, nor about correctness.
 
-Command (≈ 1 min, 11 cores; the disassembly cache lives in `build/disasm-cache`):
+To measure again (for Half-Life 2, pass `--layout build/hl2/prep/layout.json`; ≈ 1 min, 11 cores; the disassembly cache lives in `build/disasm-cache`):
 
 ```sh
 python3 tools/progress.py --all --compile-forms --layout build/game/prep/layout.json --out build/coverage.json
