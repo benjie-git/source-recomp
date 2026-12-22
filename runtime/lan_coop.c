@@ -1141,7 +1141,8 @@ static void server_handle(rt_lan_server *s, int fd) {
         snprintf(want_code, sizeof(want_code), "%s", s->pairing_code);
         if (want_code[0] && have && !strcmp(got_code, want_code)) {
             s->failed_pairing_attempts = 0;
-        } else if (++s->failed_pairing_attempts >= RT_LAN_PAIRING_MAX_ATTEMPTS) {
+        } else if (want_code[0] && have && got_code[0] &&
+                   ++s->failed_pairing_attempts >= RT_LAN_PAIRING_MAX_ATTEMPTS) {
             // Too many wrong codes: switch to a fresh one so a guessed code
             // cannot keep knocking. The host UI picks the rotation up and
             // shows the new code.

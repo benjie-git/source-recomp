@@ -1509,7 +1509,6 @@ static int address_score(uint32_t ip) {
     const rt_game_profile *profile = rt_ios_current_game()->profile;
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
-    NSString *pairing = [self trimmedPairingCode];
     __weak P2LanOverlayView *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         rt_lan_limits limits;
@@ -1519,7 +1518,8 @@ static int address_score(uint32_t ip) {
         rt_lan_client_options opt;
         rt_lan_client_options_default(&opt);
         opt.timeout_ms = 4000;
-        if (pairing.length) snprintf(opt.pairing_code, sizeof(opt.pairing_code), "%s", pairing.UTF8String);
+        // Discovery probes never send the pairing code: only beginJoin
+        // authenticates, so probing cannot burn failed-code attempts.
         char err[256] = "";
         int rc = rt_lan_client_fetch_info(address.UTF8String, port, &limits, expectGame.UTF8String, expectMod.UTF8String,
                                           &info, &opt, err, sizeof(err));
@@ -1623,14 +1623,6 @@ static int address_score(uint32_t ip) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self ensureJoinFieldVisible:YES];
     });
-}
-
-- (void)textFieldDidEndEditing:(UITextField *)textField {
-    if (textField != self.pairingField) return;
-    P2LanEntry *e = self.selectedEntry;
-    if (e && !e.builtinHost && e.infoValid && !e.infoFetching && !atomic_load(&_joining) &&
-        self.trimmedPairingCode.length == LAN_PAIRING_LENGTH)
-        [self fetchInfoForEntry:e];
 }
 
 - (void)updateDetail {

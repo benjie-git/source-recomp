@@ -340,6 +340,23 @@ RT_CHECK(lan_server_client_roundtrip) {
     rt_lan_client_options wrong;
     rt_lan_client_options_default(&wrong);
     snprintf(wrong.pairing_code, sizeof(wrong.pairing_code), "0000");
+    // Empty/missing codes (the Join tab probing hosts before the player types
+    // the code) must not count as failed attempts or rotate the code.
+    for (int attempt = 0; attempt < RT_LAN_PAIRING_MAX_ATTEMPTS + 2; ++attempt) {
+        assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
+                                        &info, NULL, err, sizeof(err)) < 0);
+        assert(strstr(err, "HTTP 401"));
+    }
+    rt_lan_client_options empty;
+    rt_lan_client_options_default(&empty);
+    for (int attempt = 0; attempt < RT_LAN_PAIRING_MAX_ATTEMPTS + 2; ++attempt) {
+        assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
+                                        &info, &empty, err, sizeof(err)) < 0);
+        assert(strstr(err, "HTTP 401"));
+    }
+    char after_empty[32] = "";
+    assert(rt_lan_server_pairing_code(server, after_empty, sizeof(after_empty)) == 0);
+    assert(!strcmp(after_empty, old_code));
     for (int attempt = 0; attempt < RT_LAN_PAIRING_MAX_ATTEMPTS; ++attempt) {
         assert(rt_lan_client_fetch_info("127.0.0.1", port, &limits, "portal2", "portal2",
                                         &info, &wrong, err, sizeof(err)) < 0);
