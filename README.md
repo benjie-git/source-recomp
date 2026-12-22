@@ -125,13 +125,13 @@ in Steam with the account that owns it.
    [latest release](https://github.com/kanapitsas/source-recomp/releases/latest),
    unzip it and open **Natif Installer**. It offers to install the Xcode
    command line tools if they are missing.
-2. Get the game's Linux binaries: click **Open Steam console** in the
-   installer and paste the commands it shows: `download_depot 620 661 6767451192724244061`
+2. Get the game's Linux binaries: click **Open Steam Console** in the
+   installer's Game Files step and paste the commands it shows: `download_depot 620 661 6767451192724244061`
    (`220 224` for Half-Life 2, `400 404` for Portal). Portal 2 also offers
    `download_depot 620 624` (its Windows `client.dll`), which is optional:
    single-player works without it, while LAN co-op and joining Steam-hosted
    servers need it. Wait for “Depot download complete”.
-3. When the installer has found them, tick the games and click **Build**
+3. When the installer has found them, continue to the last step and click **Build**
    (about 10 minutes each for Portal 2 and Portal, 10 to 20 for Half-Life 2),
    then open the game from the installer. The apps are in `~/Applications`.
 
@@ -536,7 +536,7 @@ profiles.
 - `tests/`: Python tests (`test_*.py`) and C checks (`checks_*.c`) linked
   into `abi-smoke`.
 - `ios/`: app shell, Settings bundle, dependency build, signing project.
-- `installer/`: the Mac installer app (SwiftUI, one file).
+- `installer/`: the Mac installer app (SwiftUI): detection and build, window, demo mode.
 - `config/`: `game-roots.json`, `hl2-roots.json` and `portal1-roots.json`
   (indirect call roots of Portal 2, Half-Life 2 and Portal); `local.json` is
   yours and ignored by git.

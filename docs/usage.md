@@ -378,3 +378,6 @@ Maintainer steps; users never need them.
    or ad hoc signed without the certificate, users go through System Settings
    > Privacy & Security > Open Anyway once. `P2_SIGN_IDENTITY` picks another
    certificate (`-` forces ad hoc), `P2_NOTARY_PROFILE` another profile.
+   To look at a screen of the installer without building a game, start the
+   app's `Contents/MacOS/installer` with `--demo building` (the other screens
+   are listed in `installer/Demo.swift`).
