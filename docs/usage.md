@@ -36,10 +36,6 @@ for Half-Life 2) falls back to English.
 > your menus are translated but the voices are English, change the language in
 > Steam (Properties > Language) and let it update the game.
 
-- **Portal**: only the first rule works for now. `tools/language.py` does not
-  know Portal's resource folder, so every other choice falls back to English.
-  Pass `-language <name>` yourself:
-  `python3 tools/make_app.py --game portal1 -- -game portal -novid -language french`.
 - **iPhone**: the language is written into the app when it is built, with the
   same rules. Rebuild after changing it.
 - `python3 tools/language.py --explain` prints the choice and its origin, for

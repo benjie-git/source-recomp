@@ -55,8 +55,8 @@ or `depot_401`, and in `depot_404`. Otherwise pass the folders:
 - Saves and settings: `~/Library/Application Support/Portal Natif/userdata`.
 - Log: `~/Library/Logs/PortalNatif.log`.
 - To force OpenGL: `open --env P2_RENDERER=opengl -a "Portal Natif"`.
-- The game stays in English unless you
-  [pass `-language`](usage.md#game-language).
+- The game follows the [language rules](usage.md#game-language) of the other
+  games.
 - `./uninstall.sh` asks about this app and its saves separately from the other
   games.
 
