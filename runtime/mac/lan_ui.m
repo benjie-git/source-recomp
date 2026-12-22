@@ -1823,7 +1823,6 @@ static void set_host_error(NSString *title, NSString *message) {
     const rt_game_profile *profile = rt_game_profile_current();
     NSString *expectGame = [NSString stringWithUTF8String:profile->name];
     NSString *expectMod = [NSString stringWithUTF8String:profile->mod];
-    NSString *pairing = [self trimmedPairingCode];
     __weak P2MacLanManager *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         rt_lan_limits limits;
@@ -1833,7 +1832,8 @@ static void set_host_error(NSString *title, NSString *message) {
         rt_lan_client_options opt;
         rt_lan_client_options_default(&opt);
         opt.timeout_ms = 4000;
-        if (pairing.length) snprintf(opt.pairing_code, sizeof(opt.pairing_code), "%s", pairing.UTF8String);
+        // Discovery probes never send the pairing code: only beginJoin
+        // authenticates, so probing cannot burn failed-code attempts.
         char err[256] = "";
         int rc = rt_lan_client_fetch_info(address.UTF8String, port, &limits, expectGame.UTF8String,
                                           expectMod.UTF8String, &info, &opt, err, sizeof(err));
@@ -1926,14 +1926,6 @@ static void set_host_error(NSString *title, NSString *message) {
         return YES;
     }
     return NO;
-}
-
-- (void)controlTextDidEndEditing:(NSNotification *)notification {
-    if (notification.object != self.joinPairingField) return;
-    P2MacJoinEntry *e = self.selectedJoinEntry;
-    if (e && !e.builtinHost && e.infoValid && !e.infoFetching && !atomic_load(&_joinActive) &&
-        self.trimmedPairingCode.length == LAN_PAIRING_LENGTH)
-        [self fetchJoinInfo:e];
 }
 
 - (void)updateJoinDetail {
