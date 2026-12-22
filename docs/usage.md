@@ -192,8 +192,9 @@ python3 tools/steam_saves.py push              # app -> Steam game folder
 Add `--game hl2`, `portal1` or `mel` before the command for another game.
 Quit the game first. `push` only copies files into Steam's folder; the upload is
 Steam's: with Steam open and online, open the game and quit it, then check the
-Cloud status in the Steam library. The upload of a new save this way has not
-been tested yet.
+Cloud status in the Steam library. Checked on 22 December 2026 with Portal 2:
+Steam uploaded four new saves and four replaced autosaves at the end of the
+next session.
 
 - Copied: `*.sav`, `*.sav.kv` and `*.tga`. Nothing is deleted on either side.
 - A save that is newer in the Steam folder, or changed on both sides since the
