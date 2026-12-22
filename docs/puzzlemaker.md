@@ -1,14 +1,30 @@
 # Puzzle Maker on macOS
 
-Puzzle Maker needs both a mounted SDK content tree and native map compilers.
-Creating a writable SDK directory alone does not fix VMF export: the Linux
-filesystem rejects absolute writes outside its mounted search paths before
-calling fopen. App packaging, the app launcher and `run_game.py` regenerate the
-user-data copy of `portal2/gameinfo.txt` from the Steam file and add an
-`SDKCONTENT` search path. The custom path ID keeps GAME asset priority
-unchanged. The usual overlay redirects exported VMF/BSP files to user data.
+Portal 2's Puzzle Maker needs the game's map compilers (VBSP, VVIS and VRAD) to
+build a chamber. They are recompiled like the game, as an option: about ten more
+minutes of build and 220 MB in the app. Without them the editor opens, but Build
+and Play cannot compile the chamber.
 
-Build with your own Linux depot and game files:
+## Install
+
+Tick the Puzzle Maker box under Portal 2 in the Natif Installer, or run:
+
+```sh
+./setup.sh --puzzle-maker
+```
+
+If the Linux depot has no `vbsp_linux`, or the compilers do not build, the game
+is still installed without them.
+
+> [!IMPORTANT]
+> Running `./setup.sh` again without `--puzzle-maker` makes an app without the
+> compilers. Pass the option each time.
+
+Your chambers and saves stay in their existing folders; nothing is migrated or
+deleted. The compilers contain Valve's code, like the game binary: keep them
+private.
+
+By hand, with your own Linux depot and game files:
 
 ```sh
 python3 tools/gameprep.py --game portal2
@@ -17,34 +33,41 @@ python3 tools/build_puzzlemaker.py
 python3 tools/make_app.py --game portal2
 ```
 
-`./setup.sh --puzzle-maker` does the same, and so does the Puzzle Maker box
-under Portal 2 in the installer app. The compilers are opt-in because
-they add about ten minutes to the build and 220 MB to the app; without the
-option the editor opens, but Build and Play cannot compile the chamber. The
-game still installs if the Linux depot has no `vbsp_linux` or the compilers
-do not build.
-When the build succeeds, packaging includes
-`Contents/MacOS/portal2-map-compiler` and its matching images under
-`Contents/Resources/map-compiler/prep`. Keep these private, like the game binary.
-The game intercepts child launches of `vbsp_linux`, `vvis_linux`, and `vrad_linux`
-and executes the native host with the existing arguments, pipes, and user-data
-root. VBSP has a separate layout because its ET_EXEC address range overlaps the
-game's libraries. VVIS and VRAD use their `launchable_dll_1` interfaces in that
-host. ELF COPY relocations are applied after loading all images and imported
-objects, before constructors run. The compiler host starts its mmap area at
-`0x30000000` to leave room for its static segments.
+## How it works
 
-For a repository diagnostic run, the host is found next to `portal2-native`,
-with images in `build/tools/vbsp/prep`. `P2_MAP_COMPILER` and
-`P2_MAP_COMPILER_IMAGES` override these paths. `P2_TRACE_FILES=preview.vmf`
-traces actual file opens; it cannot show a write that the guest filesystem
-rejects before fopen. Compiler child launches produce `[map-compiler]` lines.
+**Exporting the chamber.** The Linux filesystem rejects absolute writes outside
+its mounted search paths before calling `fopen`, so creating a writable SDK
+folder is not enough. App packaging, the app launcher and `run_game.py`
+regenerate the user-data copy of `portal2/gameinfo.txt` from the Steam file and
+add an `SDKCONTENT` search path. Its custom path ID keeps the priority of GAME
+assets unchanged. The usual overlay redirects exported VMF and BSP files to the
+user data.
 
-Chambers and saves remain in their existing directories. These changes do not
-migrate or delete them.
+**Running the compilers.** The app holds one native host,
+`Contents/MacOS/portal2-map-compiler`, and its images in
+`Contents/Resources/map-compiler/prep`. The game's child launches of
+`vbsp_linux`, `vvis_linux` and `vrad_linux` are intercepted and run that host
+with the same arguments, pipes and user data.
 
-Compiler completion also needs SIGCHLD delivery. The runtime defers the host
-signal until the guest next polls, invokes the registered guest handler, and
-restores the CPU registers. The game handler reaps the compiler and records its
-exit status. Process completion also invalidates parent overlay lookups after
-external writes.
+- VBSP has a separate layout, because its ET_EXEC address range overlaps the
+  game's libraries. VVIS and VRAD use their `launchable_dll_1` interfaces in
+  that host.
+- ELF COPY relocations are applied after loading all images and imported
+  objects, before constructors run.
+- The host starts its mmap area at `0x30000000` to leave room for its static
+  segments.
+
+**Noticing the end.** The runtime defers the host's SIGCHLD until the guest next
+polls, calls the registered guest handler and restores the CPU registers. The
+game's handler reaps the compiler and records its exit status. The end of a
+process also invalidates the parent's overlay lookups, since files were written
+outside it.
+
+## Diagnostics
+
+- Compiler launches print `[map-compiler]` lines in the log.
+- `P2_TRACE_FILES=preview.vmf` traces the file's opens. It cannot show a write
+  that the guest filesystem rejects before `fopen`.
+- When running from the repository, the host is found next to `portal2-native`,
+  with images in `build/tools/vbsp/prep`. `P2_MAP_COMPILER` and
+  `P2_MAP_COMPILER_IMAGES` override these paths.

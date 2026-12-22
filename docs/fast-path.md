@@ -1,5 +1,8 @@
 # Fast paths in generated code
 
+How the translated code avoids most of its overhead, and the build options that
+turn this on. To play, `--release` (what `setup.sh` uses) is all you need.
+
 Excluding host shims, three costs dominated the translated code: software
 memory checks (10 to 14 instructions per access), routing every call through
 `rt_call` → `rt_dispatch` → `rt_lookup`, and reloading guest registers after
