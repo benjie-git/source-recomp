@@ -137,9 +137,9 @@ the fork, `Direct3DCreate9` without `d3d9metal_init` means upstream. The
 ### Upstream library: behaviour to know
 
 > [!NOTE]
-> On a display with EDR headroom, upstream presents in HDR by default, so the
-> game looks brighter than with the fork or OpenGL.
-> `MTLD3D_CONFIG="color.hdr.enable=false"` turns it off.
+> Upstream can present in HDR on a display with EDR headroom, which makes the
+> game look brighter. The runtime turns that off by default (#101);
+> `MTLD3D_CONFIG="color.hdr.enable=true"` turns it back on.
 
 <details>
 <summary>Settings</summary>
@@ -147,7 +147,8 @@ the fork, `Direct3DCreate9` without `d3d9metal_init` means upstream. The
 The runtime puts these keys in front of `MTLD3D_CONFIG` before
 the first `Direct3DCreate9` (a key you set there comes later and wins):
 the same memory caps as the fork; `adapter.spoof=nvidia`, the counterpart
-of the fork's vendor id (issue #20); `log.dir=<user_dir>/d3d9metal-logs`,
+of the fork's vendor id (issue #20); `color.hdr.enable=false` (see HDR
+below); `log.dir=<user_dir>/d3d9metal-logs`,
 since mtld3d logs next to the executable by default, which may be inside
 a signed app; and `shaderCache.enable=false` when the executable is inside
 a `.app` bundle, with a line on stderr, since upstream writes
@@ -166,9 +167,10 @@ and `P2_D3D9_CACHE` have no upstream counterpart.
 Upstream adds its own Metal view inside SDL's and, on a display with
 EDR headroom, presents in HDR by default (`color.hdr.enable = true`: the
 SDR picture is tone-mapped up, its whites reach the display's headroom).
-The fork's native build always stays SDR in the host's layer, so the game
-looks brighter on upstream. The bridge keeps upstream's default;
-`MTLD3D_CONFIG="color.hdr.enable=false"` turns it off.
+The runtime sets `color.hdr.enable=false`, so the game stays SDR as with
+the fork and OpenGL: on a MacBook Neo the HDR layer made fullscreen
+refresh less than once a second while windowed mode was fine (#101).
+`MTLD3D_CONFIG="color.hdr.enable=true"` turns HDR back on.
 
 </details>
 

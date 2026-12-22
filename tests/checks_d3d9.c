@@ -1274,7 +1274,7 @@ RT_CHECK(d3d9_upstream_config_defaults) {
     char buf[1024], want[1024];
     const char *user = "/Users/u/Library/Application Support/Portal 2 Natif";
     assert(rt_d3d9_upstream_defaults(buf, sizeof(buf), NULL, user, "/p/build") == 0);
-    snprintf(want, sizeof(want), "%s;adapter.spoof=nvidia;log.dir=%s/d3d9metal-logs", rt_d3d9_memory_defaults, user);
+    snprintf(want, sizeof(want), "%s;adapter.spoof=nvidia;color.hdr.enable=false;log.dir=%s/d3d9metal-logs", rt_d3d9_memory_defaults, user);
     assert(!strcmp(buf, want));
     static const struct { const char *vendor, *spoof; } vendors[] = {
         {"10de", "nvidia"}, {"10DE", "nvidia"}, {"1002", "amd"}, {"106b", "none"}, {"8086", "none"}, {"", "nvidia"}, {"zz", "nvidia"}};

@@ -293,6 +293,10 @@ static int inside_app_bundle(const char *dir) {
 //   des ombres). L'amont ne sait annoncer que none, nvidia ou amd :
 //   P2_D3D9_VENDOR_ID 10de → nvidia, 1002 → amd, toute autre valeur → none
 //   (identité réelle, Apple) ; P2_D3D9_DEVICE_ID n'a pas d'équivalent.
+// - color.hdr.enable=false : l'amont passe la couche en HDR (EDR) dès que la
+//   dalle annonce une marge. En plein écran sur un MacBook Neo (A18 Pro),
+//   l'image n'était alors presque plus rafraîchie (issue #101) ; le jeu ne
+//   produit que du SDR, et la branche comme OpenGL restent en SDR.
 // - log.dir : par défaut, mtld3d-logs à côté de l'exécutable, qui peut être
 //   dans un paquet .app signé ; ici <user_root>/d3d9metal-logs.
 // - shaderCache.enable=false si l'exécutable est dans un paquet .app : le
@@ -303,7 +307,7 @@ int rt_d3d9_upstream_defaults(char *out, size_t size, const char *vendor, const 
     uint16_t id = parse_id(vendor, 0x10de);
     const char *spoof = id == 0x10de ? "nvidia" : id == 0x1002 ? "amd" : "none";
     int flags = 0;
-    size_t used = (size_t)snprintf(out, size, "%s;adapter.spoof=%s", rt_d3d9_memory_defaults, spoof);
+    size_t used = (size_t)snprintf(out, size, "%s;adapter.spoof=%s;color.hdr.enable=false", rt_d3d9_memory_defaults, spoof);
     // Un chemin contenant « ; » couperait la chaîne : clé omise.
     if (user_root && *user_root && !strchr(user_root, ';') && used < size)
         used += (size_t)snprintf(out + used, size - used, ";log.dir=%s/d3d9metal-logs", user_root);
