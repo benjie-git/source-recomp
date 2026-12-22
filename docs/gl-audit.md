@@ -1,8 +1,10 @@
 # OpenGL audit of `libtogl.so` (Linux i386) against Apple's OpenGL (25 October 2026)
 
-This audit predates rendering. Its conclusions held: togl runs on the legacy
-2.1 context and is the OpenGL path of the project. The default renderer is
-now the Direct3D 9 bridge of [d3d9-bridge.md](d3d9-bridge.md).
+> [!NOTE]
+> Dated audit, written before anything rendered. Its [conclusion](#conclusion)
+> held: togl runs on the legacy 2.1 context and is the project's OpenGL path.
+> The default renderer is now the Direct3D 9 bridge of
+> [d3d9-bridge.md](d3d9-bridge.md).
 
 Sources: disassembly of `bin/linux32/libtogl.so` (the `COpenGLEntryPoints`
 constructor at 0x3b050–0x3d820, called by `GetOpenGLEntryPoints`) and of
