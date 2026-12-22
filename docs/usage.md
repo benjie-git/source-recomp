@@ -480,6 +480,9 @@ Maintainer steps; users never need them.
 3. **Installer**: tag the release, run `tools/build_installer.sh` (the app
    embeds `git archive HEAD`, so commit first) and upload
    `build/installer/Natif-Installer-<tag>.zip`.
+   To look at a screen of the installer without building a game, start the
+   app's `Contents/MacOS/installer` with `--demo building` (the other screens
+   are listed in `installer/Demo.swift`).
 
 With the certificate and the profile, the script signs with the hardened
 runtime, notarizes, staples and checks the result with `spctl`; it prints which
